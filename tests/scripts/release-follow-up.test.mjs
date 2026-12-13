@@ -47,6 +47,11 @@ it('requires the failed Vitest name in a green file and rejects collection failu
   const stage = 'verify-tests';
   const cases = failedCases(stage, stdout, stderr);
   expect(failedCases(stage, stdout, stderr.replaceAll('/', '\\'))).toEqual(cases);
+  for (const label of ['independent', 'exclusive', 'model', '|model|']) {
+    const labeled = stderr.replace('FAIL  ', 'FAIL   ' + label + '  ');
+    expect(failedCases(stage, stdout, labeled)).toEqual(cases);
+    expect(failedCases(stage, stdout, labeled.replaceAll('/', '\\'))).toEqual(cases);
+  }
   const result = { success: true, testResults: [{ name: '/work/tests/main/edit.test.ts', status: 'passed',
     assertionResults: [{ status: 'passed', ancestorTitles: ['guard'], title: 'stale' }] }] };
   const verify = () => checkResult({ stage, path: cases[0].path, cases }, result);

@@ -26,7 +26,7 @@ export function failedCases(stage, stdout, stderr) {
   // Windows reporters use ASCII status marks and native path separators.
   // Only normalize the path prefix. A backslash in a title is significant.
   const log = (clean(stdout) + '\n' + clean(stderr))
-    .replace(/^ (?: *(?:✓|✘|ok|x|×) +\d+ |FAIL +(?:\|[^|]+\| +)?)tests[\\/][\w./\\-]+\.(?:spec|test)\.(?:ts|mjs)(?=:\d+| > )/gm,
+    .replace(/^ (?: *(?:✓|✘|ok|x|×) +\d+ |FAIL +(?:(?:\|[^|]+\||independent|model|exclusive) +)?)tests[\\/][\w./\\-]+\.(?:spec|test)\.(?:ts|mjs)(?=:\d+| > )/gm,
       prefix => prefix.replaceAll('\\', '/'));
   if (stage === 'verify-renderer') {
     const total = Number(/^Running (\d+) tests using \d+ workers?$/m.exec(log)?.[1]);
@@ -43,7 +43,7 @@ export function failedCases(stage, stdout, stderr) {
   }
   check(stage === 'verify-tests', 'Only completed regression suites can be followed up.');
   const counts = /^ +Tests +(\d+) failed \| (\d+) passed(?: \| (\d+) skipped)? \((\d+)\)/m.exec(log);
-  const failures = [...log.matchAll(/^ FAIL +(?:\|[^|]+\| +)?(tests\/[\w./-]+\.test\.(?:ts|mjs)) > (.+)$/gm)];
+  const failures = [...log.matchAll(/^ FAIL +(?:(?:\|[^|]+\||independent|model|exclusive) +)?(tests\/[\w./-]+\.test\.(?:ts|mjs)) > (.+)$/gm)];
   check(counts && failures.length === Number(counts[1]) && failures.length + Number(counts[2]) +
     Number(counts[3] ?? 0) === Number(counts[4]) && !/Failed Suites|Unhandled Errors|^ +Errors +\d+/m.test(log),
   'Incomplete Vitest accounting.');
