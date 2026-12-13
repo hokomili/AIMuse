@@ -1,4 +1,4 @@
-name: Verify the RC4 Windows installer
+name: Inspect RC4 removal after an idle interval
 on:
   push:
     branches: [codex/rc4-windows-installer]
@@ -101,7 +101,7 @@ jobs:
             $install.Dispose()
           }
 
-      - name: Run the registered uninstaller from a fresh shell
+      - name: Verify full removal after a minute idle and report installer diagnostics
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -115,17 +115,31 @@ jobs:
           function InstalledProcesses {
             Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) }
           }
+          $vendorHash = '76359cd4b0349a83337b941332ad042c90351c2bb0a4628307740324c97984cc'
+          $helper = Join-Path $app 'squirrel.exe'
+          if ((Get-FileHash -LiteralPath $helper).Hash -ne $vendorHash) { throw 'Unexpected installer helper' }
+          Write-Host 'Verified the installed version helper against the NuGet vendor hash.'
           $idle = 0
-          $limit = [DateTime]::UtcNow.AddSeconds(80)
-          while ($idle -lt 15 -and [DateTime]::UtcNow -lt $limit) {
+          $limit = [DateTime]::UtcNow.AddSeconds(130)
+          while ($idle -lt 60 -and [DateTime]::UtcNow -lt $limit) {
             if (@(InstalledProcesses).Count) { $idle = 0 } else { $idle++ }
             Start-Sleep -Seconds 1
           }
-          if ($idle -lt 15) { throw 'Installed app process still running' }
+          if ($idle -lt 60) { throw 'Installed app process still running' }
           Write-Host 'Installed process tree exited. Starting registered uninstaller.'
           $remove = Start-Process -FilePath $updater -ArgumentList '--uninstall','-s' -PassThru -Wait
           if ($remove.ExitCode -ne 0) { throw "Uninstaller exit $($remove.ExitCode)" }
           $remove.Dispose()
+          foreach ($log in @("$env:TEMP\SquirrelSetup.log","$env:LOCALAPPDATA\SquirrelTemp\SquirrelSetup.log","$root\SquirrelSetup.log")) {
+            if (Test-Path -LiteralPath $log -PathType Leaf) {
+              $lines = Get-Content -LiteralPath $log -Tail 150
+              foreach ($pattern in @("full uninstall","access.*denied","being used","sharing violation","could not delete","cleanup hook","directory is not empty","uninstall.*error","exception","retry","timed out")) {
+                $hits = @($lines | Where-Object { $_ -match $pattern }).Count
+                if ($hits) { Write-Host "Squirrel event [$pattern], hits $hits" }
+              }
+            }
+          }
+          Write-Host "After updater exit, helper present $(Test-Path $helper), app present $(Test-Path $exe), registered $(Test-Path $key)"
           $clock = [Diagnostics.Stopwatch]::StartNew()
           while (((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $key)) -and $clock.Elapsed.TotalSeconds -lt 90) {
             Start-Sleep -Seconds 2
@@ -137,6 +151,7 @@ jobs:
           if ($left.Count -or $active.Count -or (Test-Path $key) -or (Test-Path $exe)) {
             foreach ($f in $left | Select-Object -First 10) {
               Write-Host "Retained file $($f.Name) $($f.Length) bytes"
+              Write-Host "Vendor helper match $((Get-FileHash -LiteralPath $f.FullName).Hash -eq $vendorHash)"
               try {
                 $s=[IO.File]::Open($f.FullName,'Open','Read','None')
                 $s.Dispose()
