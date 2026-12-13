@@ -175,7 +175,8 @@ describe('one-time MCP bridge client setup', () => {
       const source = await readFile(new URL('../../src/main/main.ts', import.meta.url), 'utf8');
       expect(source).toContain('bootstrapMcpBridgeEntry(applicationArguments, app)');
       expect(source).toContain('if (bridgeBootstrap.failed)');
-      expect(source).toContain('if (!bridgeMode)');
+      // Neither the MCP bridge nor Windows installer maintenance starts an editor.
+      expect(source).toMatch(/if\s*\(!bridgeMode && !maintenance\)\s*\{\s*installEarlyBackgroundPresentation\(/u);
       expect(source).not.toContain('if (!bridgeEntry)');
       expect(source).not.toContain("app.setPath('userData', bridgeEntry.electronUserDataPath)");
       expect(source).toContain('buildMcpBridgeLaunch({ executablePath: process.execPath');
