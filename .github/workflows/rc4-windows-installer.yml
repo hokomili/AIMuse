@@ -1,0 +1,119 @@
+name: Verify the RC4 Windows installer
+on:
+  push:
+    branches: [codex/rc4-windows-installer]
+    paths: [.github/workflows/rc4-windows-installer.yml]
+
+permissions:
+  # GitHub requires push access to read unpublished release assets.
+  # Only the download step receives this temporary token. No checkout or third-party actions.
+  contents: write
+
+jobs:
+  installer:
+    if: github.repository == 'hokomili/AIMuse'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download two checksum-pinned release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(
+            @{ Id = 875792353; Name = 'AIMuse-Setup.exe'; Hash = '827b654fc43e92f33dafa431f555c1241b41f5bc9d7cb27362bb5d2484a5a217' }
+            @{ Id = 875794401; Name = 'portable.zip'; Hash = '7b3c8e62875f0b6b835a8c53728514023a1527f554f3f351d211829206ebd33d' }
+          )
+          foreach ($f in $files) {
+            $uri = "$env:GITHUB_API_URL/repos/hokomili/AIMuse/releases/assets/$($f.Id)"
+            $headers = @{ Accept = 'application/octet-stream'; Authorization = "Bearer $env:GH_TOKEN" }
+            Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $f.Name
+            $actual = (Get-FileHash -LiteralPath $f.Name).Hash
+            if ($actual -ne $f.Hash) { throw 'Release asset hash mismatch' }
+            Write-Host "$($f.Name) SHA256 $actual"
+          }
+
+      - name: Install, compare payload, launch and uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path 'AIMuse-Setup.exe').Path
+          $root = Join-Path $env:LOCALAPPDATA 'aimuse'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\aimuse'
+          if ((Test-Path $root) -or (Test-Path $key)) { throw 'Requires a clean VM' }
+          function Check-Unsigned([string]$file) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            if ($sig.Status -ne 'NotSigned') { throw "Unexpected signature state $($sig.Status)" }
+            Write-Host "$([IO.Path]::GetFileName($file)) is unsigned as disclosed for this prerelease"
+          }
+          Check-Unsigned $setup
+          function Show-InstallerState([string]$stage) {
+            $appRunning = @(Get-Process -Name AIMuse -ErrorAction SilentlyContinue | Where-Object { $_.Path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })
+            Write-Host "$stage app processes $($appRunning.Count)"
+            foreach ($p in $appRunning) {
+              $argsText = (Get-CimInstance Win32_Process -Filter "ProcessId = $($p.Id)").CommandLine
+              Write-Host "App PID $($p.Id) hook $($argsText -match '--squirrel-')"
+            }
+          }
+          $install = Start-Process -FilePath $setup -ArgumentList '--silent' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Setup exit $($install.ExitCode)" }
+          $updater = Join-Path $root 'Update.exe'
+          $app = Join-Path $root 'app-0.1.0-rc4'
+          $exe = Join-Path $app 'AIMuse.exe'
+          if (!(Test-Path $updater -PathType Leaf)) { throw 'Missing updater' }
+          Show-InstallerState 'After install'
+          try {
+            $reg = Get-ItemProperty -LiteralPath $key
+            Write-Host "Registered $($reg.DisplayName) $($reg.DisplayVersion)"
+            Check-Unsigned $exe
+            $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path 'portable.zip').Path)
+            $count = 0
+            try {
+              foreach ($entry in $archive.Entries) {
+                if (!$entry.Name) { continue }
+                $file = [IO.Path]::GetFullPath((Join-Path $app $entry.FullName))
+                if (!$file.StartsWith($app + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected path' }
+                $stream = $entry.Open()
+                try { $expected = (Get-FileHash -InputStream $stream).Hash }
+                finally { $stream.Dispose() }
+                if ((Get-Item -LiteralPath $file).Length -ne $entry.Length -or (Get-FileHash -LiteralPath $file).Hash -ne $expected) {
+                  throw "Installed file mismatch $($entry.FullName)"
+                }
+                $count++
+              }
+            } finally { $archive.Dispose() }
+            if ($count -ne 83) { throw "Unexpected file count $count" }
+            Write-Host "Verified $count installed files against the frozen Windows ZIP"
+            $profileDir = Join-Path $env:RUNNER_TEMP 'aimuse-private'
+            $stdout = Join-Path $env:RUNNER_TEMP 'status.json'
+            $arguments = @('--cli','--profile',('"' + $profileDir + '"'),'--standalone','status')
+            $cli = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -RedirectStandardOutput $stdout
+            if (!$cli.WaitForExit(60000)) { throw 'Installed CLI did not exit' }
+            $cli.WaitForExit()
+            if ($cli.ExitCode -ne 0) { throw "Installed CLI exit $($cli.ExitCode)" }
+            $reply = Get-Content -Raw -LiteralPath $stdout | ConvertFrom-Json
+            if (!$reply.ok -or $reply.data.live -or !$reply.data.engine.running) { throw 'Installed CLI status failed' }
+            Write-Host 'Installed executable launched a standalone engine and exited cleanly'
+          } finally {
+            Show-InstallerState 'Before removal'
+            if ($reg.UninstallString -notmatch 'Update\.exe"?\s+--uninstall') { throw 'Unexpected uninstall command' }
+            $remove = Start-Process -FilePath $updater -ArgumentList '--uninstall','-s' -PassThru -Wait
+            if ($remove.ExitCode -ne 0) { throw "Uninstaller exit $($remove.ExitCode)" }
+            $deadline = [DateTime]::UtcNow.AddSeconds(25)
+            while (((Test-Path $exe) -or (Test-Path $key)) -and [DateTime]::UtcNow -lt $deadline) {
+              Start-Sleep -Milliseconds 500
+            }
+            Show-InstallerState 'After removal'
+            Write-Host "Executable present $(Test-Path $exe), registration present $(Test-Path $key), removal marker $(Test-Path (Join-Path $root '.dead'))"
+            if ((Test-Path $exe) -or (Test-Path $key)) {
+              foreach ($log in @("$env:LOCALAPPDATA\SquirrelTemp\SquirrelSetup.log","$root\SquirrelSetup.log","$env:TEMP\SquirrelSetup.log")) {
+                if (Test-Path $log) {
+                  Get-Content -Tail 100 -LiteralPath $log | Where-Object { $_ -match 'delete|exception|denied|uninstall' } | Select-Object -Last 8 | ForEach-Object { Write-Host ($_ -replace [regex]::Escape($env:USERPROFILE),'<profile>') }
+                }
+              }
+              throw 'Uninstall left installed app or registration'
+            }
+            Write-Host 'Uninstall removed application and registration'
+          }
