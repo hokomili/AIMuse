@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createProject, createTrack, type AIMuseProject } from '@aimuse/core';
 import { McpHost } from '../../src/main/mcp-host';
+import { StudioCommands } from '../../src/main/studio-commands';
 
 function fixture() {
   const project = createProject('song'); const track = project.tracks[project.trackOrder[0]]; const folder = createTrack('folder', 'Folder', '#abc'); project.tracks[folder.id] = folder; project.trackOrder.splice(1, 0, folder.id);
   // Exercise the real public human-admission/schema method. No host constructor,
   // server, AudioEngine, job producer, project initialization or device starts.
-  const host = Object.create(McpHost.prototype) as McpHost;
+  const studio = Object.create(StudioCommands.prototype) as StudioCommands;
+  const host = Object.assign(Object.create(McpHost.prototype), { studio }) as McpHost;
   const lookup = vi.fn((id: string): AIMuseProject | undefined => id === project.id ? structuredClone(project) : undefined);
-  (host as unknown as { options: unknown }).options = { projects: { getProject: lookup } };
-  const producer = vi.spyOn(host as unknown as { startAudition(...args: unknown[]): { jobId: string } }, 'startAudition').mockReturnValue({ jobId: 'admitted-fixture-job' });
+  (studio as unknown as { options: unknown }).options = { projects: { getProject: lookup } };
+  const producer = vi.spyOn(studio as unknown as { startAudition(...args: unknown[]): { jobId: string } }, 'startAudition').mockReturnValue({ jobId: 'admitted-fixture-job' });
   return { project, track, folder, host, lookup, producer };
 }
 afterEach(() => vi.restoreAllMocks());
