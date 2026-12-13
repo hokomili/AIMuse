@@ -36,7 +36,7 @@ jobs:
             Write-Host "$($f.Name) SHA256 $actual"
           }
 
-      - name: Install, compare payload, launch and uninstall
+      - name: Install, compare the payload and launch the app
         run: |
           $ErrorActionPreference = 'Stop'
           $setup = (Resolve-Path 'AIMuse-Setup.exe').Path
@@ -97,50 +97,55 @@ jobs:
             if (!$reply.ok -or $reply.data.live -or !$reply.data.engine.running) { throw 'Installed CLI status failed' }
             Write-Host 'Installed executable launched a standalone engine and exited cleanly'
           } finally {
-            # Give the installed process tree time to exit, independently of uninstall.
-          $cli.Dispose()
-          $install.Dispose()
+            if ($cli) { $cli.Dispose() }
+            $install.Dispose()
+          }
+
+      - name: Run the registered uninstaller from a fresh shell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:LOCALAPPDATA 'aimuse'
+          $app = Join-Path $root 'app-0.1.0-rc4'
+          $exe = Join-Path $app 'AIMuse.exe'
+          $updater = Join-Path $root 'Update.exe'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\aimuse'
+          $reg = Get-ItemProperty -LiteralPath $key
+          if ($reg.UninstallString -notmatch 'Update\.exe"?\s+--uninstall') { throw 'Unexpected uninstall command' }
+          function InstalledProcesses {
+            Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) }
+          }
           $idle = 0
-          $deadline = [DateTime]::UtcNow.AddSeconds(60)
-          while ($idle -lt 12 -and [DateTime]::UtcNow -lt $deadline) {
-            $active = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })
-            if ($active.Count) { $idle = 0 } else { $idle++ }
+          $limit = [DateTime]::UtcNow.AddSeconds(80)
+          while ($idle -lt 15 -and [DateTime]::UtcNow -lt $limit) {
+            if (@(InstalledProcesses).Count) { $idle = 0 } else { $idle++ }
             Start-Sleep -Seconds 1
           }
-          if ($idle -lt 12) { throw 'The installed process tree did not exit' }
-          Show-InstallerState 'Before removal'
-            if ($reg.UninstallString -notmatch 'Update\.exe"?\s+--uninstall') { throw 'Unexpected uninstall command' }
-            $remove = Start-Process -FilePath $updater -ArgumentList '--uninstall','-s' -PassThru -Wait
-            if ($remove.ExitCode -ne 0) { throw "Uninstaller exit $($remove.ExitCode)" }
-            $deadline = [DateTime]::UtcNow.AddSeconds(25)
-            while (((Test-Path $exe) -or (Test-Path $key)) -and [DateTime]::UtcNow -lt $deadline) {
-              Start-Sleep -Milliseconds 500
-            }
-            Show-InstallerState 'After removal'
-          $remaining = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })
-          Write-Host "Remaining installed processes $($remaining.Count)"
-          if ($remaining.Count) { throw 'Remaining process after uninstall' }
-          if (Test-Path $app) {
-            $left = @(Get-ChildItem -LiteralPath $app -Recurse -File)
-            Write-Host "Remaining installed files $($left.Count)"
-            $left | Select-Object -First 8 | ForEach-Object { Write-Host $_.Name }
-            if ($left.Count) {
-              foreach ($log in @("$env:LOCALAPPDATA\SquirrelTemp\SquirrelSetup.log","$root\SquirrelSetup.log","$env:TEMP\SquirrelSetup.log","$env:TEMP\SquirrelTemp\SquirrelSetup.log")) {
-                if (Test-Path -LiteralPath $log) {
-                  Get-Content -Tail 30 -LiteralPath $log | Where-Object { $_ -match 'delet|denied|uninstall|remov|fail|exception|access' } | Select-Object -Last 12 | ForEach-Object {Write-Host ($_ -replace [regex]::Escape($env:USERPROFILE),'<profile>')}
-                }
-              }
-              throw 'Uninstaller left files in the version directory'
-            }
+          if ($idle -lt 15) { throw 'Installed app process still running' }
+          Write-Host 'Installed process tree exited. Starting registered uninstaller.'
+          $remove = Start-Process -FilePath $updater -ArgumentList '--uninstall','-s' -PassThru -Wait
+          if ($remove.ExitCode -ne 0) { throw "Uninstaller exit $($remove.ExitCode)" }
+          $remove.Dispose()
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          while (((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $key)) -and $clock.Elapsed.TotalSeconds -lt 90) {
+            Start-Sleep -Seconds 2
           }
-            Write-Host "Executable present $(Test-Path $exe), registration present $(Test-Path $key), removal marker $(Test-Path (Join-Path $root '.dead'))"
-            if ((Test-Path $exe) -or (Test-Path $key)) {
-              foreach ($log in @("$env:LOCALAPPDATA\SquirrelTemp\SquirrelSetup.log","$root\SquirrelSetup.log","$env:TEMP\SquirrelSetup.log")) {
-                if (Test-Path $log) {
-                  Get-Content -Tail 100 -LiteralPath $log | Where-Object { $_ -match 'delete|exception|denied|uninstall' } | Select-Object -Last 8 | ForEach-Object { Write-Host ($_ -replace [regex]::Escape($env:USERPROFILE),'<profile>') }
-                }
-              }
-              throw 'Uninstall left installed app or registration'
+          $active = @(InstalledProcesses)
+          $left = @()
+          if (Test-Path -LiteralPath $app) { $left = @(Get-ChildItem -LiteralPath $app -File -Recurse -Force) }
+          Write-Host "Waited $([int]$clock.Elapsed.TotalSeconds) s. Running processes $($active.Count). Installed files $($left.Count). Registration present $(Test-Path $key). App present $(Test-Path $exe)."
+          if ($left.Count -or $active.Count -or (Test-Path $key) -or (Test-Path $exe)) {
+            foreach ($f in $left | Select-Object -First 10) {
+              Write-Host "Retained file $($f.Name) $($f.Length) bytes"
+              try {
+                $s=[IO.File]::Open($f.FullName,'Open','Read','None')
+                $s.Dispose()
+                Write-Host 'Readable exclusively after removal'
+              } catch { Write-Host "File unavailable for exclusive reading, code $($_.Exception.HResult)" }
             }
-            Write-Host 'Uninstall removed application and registration'
+            $pending = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction SilentlyContinue).PendingFileRenameOperations
+            $count = @($pending | Where-Object { $_ -and $_.Contains($root,[StringComparison]::OrdinalIgnoreCase) }).Count
+            Write-Host "Pending operations inside this installation at reboot $count"
+            throw 'Incomplete removal'
           }
+          Write-Host 'Uninstall removed all versioned files and registration. No surviving process.'
