@@ -24,8 +24,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $files = @(
-            @{ Id = 875792353; Name = 'AIMuse-Setup.exe'; Hash = '827b654fc43e92f33dafa431f555c1241b41f5bc9d7cb27362bb5d2484a5a217' }
-            @{ Id = 875794401; Name = 'portable.zip'; Hash = '7b3c8e62875f0b6b835a8c53728514023a1527f554f3f351d211829206ebd33d' }
+            @{ Id = 875929313; Name = 'AIMuse-Setup.exe'; Hash = '00450823a6bb2d5e8db97a6a0b97c35d68f8db0015be48e83bb73251b2172cfd' }
+            @{ Id = 875934452; Name = 'portable.zip'; Hash = 'c09038178939dea86fcf9cfb1a4c21bb3048578d6c71a1b6a07d3f76403d751a' }
           )
           foreach ($f in $files) {
             $uri = "$env:GITHUB_API_URL/repos/hokomili/AIMuse/releases/assets/$($f.Id)"
