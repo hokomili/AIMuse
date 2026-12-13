@@ -110,6 +110,19 @@ describe('send and sidechain declared-value integrity', () => {
     expect(project.sidechains[route.id]).toBeUndefined();
   });
 
+  it('guarded send upserts reject deleted targets atomically while deliberate unguarded insertion remains reversible', () => {
+    const { project, routedSend } = populatedProject();
+    const deleted = commitAndVerifyInverse(project, [{ kind: 'send.delete', sendId: routedSend.id, expectedRevision: project.sends[routedSend.id].revision }]);
+    const before = structuredClone(deleted); const trackId = deleted.trackOrder[0];
+    expect(() => applyProjectTransaction(deleted, transaction(deleted.id, [
+      { kind: 'track.update', trackId, changes: { gainDb: -9 }, expectedRevision: deleted.tracks[trackId].revision },
+      { kind: 'send.upsert', send: { ...routedSend, gainDb: -3 }, expectedRevision: 0 },
+    ], REVIEWER), { authenticatedActor: REVIEWER })).toThrow(/Send no longer exists/i);
+    expect(deleted).toEqual(before);
+    const restored = commitAndVerifyInverse(deleted, [{ kind: 'send.upsert', send: routedSend }], REVIEWER);
+    expect(restored.sends[routedSend.id]).toMatchObject({ gainDb: -6, revision: 0, createdBy: REVIEWER.id });
+  });
+
   it('accepts exact bounds and rejects malformed gain, flags or bus indices before mutation', () => {
     const { project, routedSend, route } = populatedProject();
     validateProjectIntegrity(project);

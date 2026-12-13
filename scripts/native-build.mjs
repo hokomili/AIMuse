@@ -1,4 +1,5 @@
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { availableParallelism, totalmem } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -113,7 +114,8 @@ if (action === 'plan') {
 if (action === 'configure') configure();
 if (action === 'build' || action === 'test') {
   if (!hasExpectedConfiguration()) configure();
-  run(cmake, ['--build', build, '--config', 'RelWithDebInfo', '--parallel']);
+  const jobs = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2), Math.floor(totalmem() / (2 * 1024 ** 3))));
+  run(cmake, ['--build', build, '--config', 'RelWithDebInfo', '--parallel', String(jobs)]);
   stageRuntime();
 }
 if (action === 'test') run(ctest, ['--test-dir', build, '-C', 'RelWithDebInfo', '--output-on-failure']);

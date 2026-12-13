@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 import {
-  createId, entityBase, HUMAN_ACTOR, nowIso,
+  createId, createTrack, entityBase, HUMAN_ACTOR, nowIso,
   type Actor, type MediaAsset, type ProjectTransaction,
 } from '@aimuse/core';
 import { AudioEngineController } from '../../src/main/audio-engine';
@@ -129,6 +129,53 @@ describe('headless MCP media-analysis admission', () => {
     return client;
   }
 
+  it('rejects changed WAV input before cache writes through authenticated analysis and accepts restored identity', async () => {
+    const token = Buffer.alloc(32, 0x6d).toString('base64url'); const started = await host.start(token); const client = await createClient(started.url, token, 'Analysis identity client'); const listed = await client.rpc<{ tools: Array<{ name: string; description?: string }> }>('tools/list', {}); expect(listed.tools.find(tool => tool.name === 'media_manage')?.description).toContain('regular WAV source up to 256 MiB'); const project = projects.getActiveProject()!; const bytes = encodeFloat32Wav([new Float32Array(4096).fill(0.1)], 48000); const path = join(root, 'verified-analysis.wav'); await writeFile(path, bytes);
+    const asset: MediaAsset = { ...entityBase('asset'), kind: 'audio', name: 'Verified source', mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, storage: 'linked', externalPath: path }; expect(await projects.apply({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Analysis identity source', createdAt: nowIso(), operations: [{ kind: 'asset.add', asset }], checkpointPolicy: 'none' }, HUMAN_ACTOR)).toMatchObject({ status: 'committed' });
+    const joined = await client.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Identity Analyst', projectId: project.id }); const before = structuredClone(projects.getProject(project.id)); const apply = vi.spyOn(projects, 'applyDerived'); const args = { action: 'analyze', projectId: project.id, assetId: asset.id };
+    for (const changed of [bytes.subarray(0, bytes.length - 1), encodeFloat32Wav([new Float32Array(4096).fill(0.9)], 48000)]) { await writeFile(path, changed); const failed = await client.rpc<ToolCallResult>('tools/call', { name: 'media_manage', arguments: args }); expect(failed.isError).toBe(true); expect(failed.content[0]?.text).toContain('recorded asset identity'); expect(apply).not.toHaveBeenCalled(); expect(projects.getProject(project.id)).toEqual(before); await expect(access(join(root, 'managed', 'analysis'))).rejects.toMatchObject({ code: 'ENOENT' }); }
+    await writeFile(path, bytes); const result = await client.callTool<{ analysisAssetId: string; waveformAssetId: string; spectrogramAssetId: string }>('media_manage', args); const ids = [result.analysisAssetId, result.waveformAssetId, result.spectrogramAssetId]; expect(apply).toHaveBeenCalledOnce(); expect(ids.every(id => projects.getProject(project.id)!.assets[id].createdBy === joined.actor.id)).toBe(true); expect(projects.getProject(project.id)!.revision).toBe(before!.revision + 1);
+  });
+
+  it('rejects a queued analysis source replacement without registering old results and retains its cache', async () => {
+    const token = Buffer.alloc(32, 0x4e).toString('base64url'); const started = await host.start(token); const client = await createClient(started.url, token, 'Analysis snapshot client'); const project = projects.getActiveProject()!; const bytes = encodeFloat32Wav([new Float32Array(4096).fill(0.1)], 48000); const path = join(root, 'snapshot-source.wav'); await writeFile(path, bytes); const asset: MediaAsset = { ...entityBase('asset'), kind: 'audio', name: 'Snapshot source', mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, storage: 'linked', externalPath: path };
+    const edit = (operations: ProjectTransaction['operations']): ProjectTransaction => ({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Analysis snapshot peer', createdAt: nowIso(), operations, checkpointPolicy: 'none' }); expect(await projects.apply(edit([{ kind: 'asset.add', asset }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); await client.callTool('session_manage', { action: 'join', name: 'Snapshot Analyst', projectId: project.id });
+    let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; }); let entered!: () => void; const preparing = new Promise<void>(resolve => { entered = resolve; }); const prepare = audio.prepareProject.bind(audio); vi.spyOn(audio, 'prepareProject').mockImplementationOnce(async value => { entered(); await gate; return prepare(value); }); const peer = projects.apply(edit([{ kind: 'asset.delete', assetId: asset.id }, { kind: 'asset.add', asset: { ...asset, name: 'Replacement', sha256: 'a'.repeat(64) } }]), HUMAN_ACTOR); await preparing;
+    let submitted!: () => void; const queued = new Promise<void>(resolve => { submitted = resolve; }); const derive = projects.applyDerived.bind(projects); vi.spyOn(projects, 'applyDerived').mockImplementationOnce((...args) => { const result = derive(...args); submitted(); return result; }); const request = client.rpc<ToolCallResult>('tools/call', { name: 'media_manage', arguments: { action: 'analyze', projectId: project.id, assetId: asset.id } });
+    try { await queued; const cache = join(root, 'managed', 'analysis'); expect(await readdir(cache)).toHaveLength(3); release(); expect(await peer).toMatchObject({ status: 'committed' }); const before = structuredClone(projects.getProject(project.id)); const failed = await request; expect(failed.isError).toBe(true); expect(failed.content[0]?.text).toContain('Audio asset changed'); expect(projects.getProject(project.id)).toEqual(before); expect(await readdir(cache)).toHaveLength(3); }
+    finally { release(); await Promise.allSettled([peer, request]); }
+  });
+
+  it('exposes read-only mix measurements through authenticated public discovery and revision-bound rendering', async () => {
+    const token = Buffer.alloc(32, 0x44).toString('base64url'); const started = await host.start(token);
+    const client = await createClient(started.url, token, 'Mix measurement client');
+    const project = projects.getActiveProject()!; const track = project.tracks[project.trackOrder[0]];
+    await client.callTool('session_manage', { action: 'join', name: 'Mix Agent', color: '#14b8a6', projectId: project.id });
+    const help = await client.callTool<{ capabilities: Record<string, unknown> }>('aimuse_help', { topic: 'rendering' });
+    expect(help.capabilities.measurement).toContain('measure-mix');
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 1920, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip = { ...entityBase('clip'), kind: 'midi', name: 'Mix probe', trackId: track.id, color: track.color, startTick: 0, durationTicks: 1920, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    expect(await client.callTool('project_apply', { projectId: project.id, clientOperationId: 'mix-fixture', label: 'Mix fixture', operations: [{ kind: 'clip.add', clip }], commitMode: 'direct' })).toMatchObject({ status: 'committed' });
+    const before = projects.getProject(project.id); const apply = vi.spyOn(projects, 'apply');
+    const first = await client.callTool<import('../../src/common/mix-analysis').MixAnalysis>('media_manage', { action: 'measure-mix', projectId: project.id });
+    expect(first).toMatchObject({ projectId: project.id, revision: before!.revision, startTick: 0 });
+    expect(first.master.integratedLufs).not.toBeNull(); expect(first.tracks[track.id].peakL).toBeGreaterThan(0.09);
+    expect(projects.getProject(project.id)).toEqual(before); expect(apply).not.toHaveBeenCalled();
+    expect(await client.callTool('project_apply', { projectId: project.id, clientOperationId: 'mix-quieter', label: 'Mix quieter', operations: [{ kind: 'track.update', trackId: track.id, changes: { gainDb: -18 } }], commitMode: 'direct' })).toMatchObject({ status: 'committed' });
+    const second = await client.callTool<import('../../src/common/mix-analysis').MixAnalysis>('media_manage', { action: 'measure-mix', projectId: project.id });
+    expect(second.revision).toBe(first.revision + 1); expect(second.master.samplePeak / first.master.samplePeak).toBeCloseTo(10 ** (-18 / 20), 6);
+    expect(help.capabilities.sends).toContain('Pre-fader taps');
+    const bus = createTrack('aux', 'Measured return', '#14b8a6');
+    const send = { ...entityBase('send'), sourceTrackId: track.id, destinationTrackId: bus.id, gainDb: -6, preFader: false, enabled: true };
+    expect(await client.callTool('project_apply', { projectId: project.id, clientOperationId: 'mix-send', label: 'Mix send', operations: [{ kind: 'track.add', track: bus }, { kind: 'send.upsert', send }], commitMode: 'direct' })).toMatchObject({ status: 'committed' });
+    const routed = await client.callTool<import('../../src/common/mix-analysis').MixAnalysis>('media_manage', { action: 'measure-mix', projectId: project.id });
+    expect(routed.tracks[bus.id].rmsL / routed.tracks[track.id].rmsL).toBeCloseTo(10 ** (-6 / 20), 6);
+    expect(routed.master.samplePeak / second.master.samplePeak).toBeCloseTo(1 + 10 ** (-6 / 20), 6);
+    const analyze = vi.spyOn(audio, 'analyzeMix');
+    const invalid = await client.rpc<ToolCallResult>('tools/call', { name: 'media_manage', arguments: { action: 'measure-mix', projectId: project.id, assetId: 'unexpected-asset' } });
+    expect(invalid.isError).toBe(true); expect(analyze).not.toHaveBeenCalled();
+  });
+
   it('fairly admits WAV analysis with zero-effect queued cancellation and literal cache-before-commit failure behavior', async () => {
     const audioStart = vi.spyOn(audio, 'start');
     const audioRender = vi.spyOn(audio, 'render');
@@ -194,15 +241,16 @@ describe('headless MCP media-analysis admission', () => {
         activeLanes += 1;
         await laneGate;
       }
-      if (transaction.label.startsWith('Analyze ') && failAnalysisCommit) {
-        failAnalysisCommit = false;
-        return { status: 'conflict', message: 'Injected analysis commit failure.', conflict: { retryable: true } };
-      }
       return apply(transaction, actor, skipCheckpoint);
+    });
+    const analysisEdits: ProjectTransaction[] = []; const derive = projects.applyDerived.bind(projects);
+    const derivedSpy = vi.spyOn(projects, 'applyDerived').mockImplementation(async (projectId, build, actor) => {
+      if (failAnalysisCommit) { analysisEdits.push(build(projects.getProject(projectId)!)); failAnalysisCommit = false; return { status: 'conflict', message: 'Injected analysis commit failure.', conflict: { retryable: true } }; }
+      return derive(projectId, current => { const transaction = build(current); analysisEdits.push(transaction); return transaction; }, actor);
     });
     const analyzeSpy = vi.spyOn(media, 'analyze');
     const authorityFile = vi.spyOn(authority, 'file');
-    const analysisTransactions = (): ProjectTransaction[] => applySpy.mock.calls.map(([transaction]) => transaction).filter((transaction) => transaction.label.startsWith('Analyze '));
+    const analysisTransactions = (): ProjectTransaction[] => analysisEdits;
     const activeRequests = blockerClients.map((client, index) => client.callTool<{ status: string; revision?: number }>('project_apply', {
       projectId: project.id,
       clientOperationId: `media-analysis-admission-blocker-${index + 1}`,
@@ -231,7 +279,8 @@ describe('headless MCP media-analysis admission', () => {
         next: { tool: 'project_observe', arguments: { projectId: project.id }, guidance: expect.stringContaining('No media analysis source read, managed-cache output, or project transaction started') },
       });
 
-      expect(host.cancelQueuedMutations(project.id)).toBe(4);
+      expect(host.stopAgents(project.id)).toBe(5);
+      expect(projects.getMcpInfo().sessions).toEqual([]);
       const cancelled = await Promise.all(queuedAnalyses);
       expect(cancelled.every((result) => result.status === 'cancelled')).toBe(true);
       expect(cancelled.every((result) => String((result.next as { guidance?: string }).guidance).includes('Re-observe the asset and project'))).toBe(true);
@@ -274,7 +323,7 @@ describe('headless MCP media-analysis admission', () => {
       host.cancelQueuedMutations(project.id);
       releaseLanes();
       await Promise.allSettled(activeRequests);
-      applySpy.mockRestore();
+      applySpy.mockRestore(); derivedSpy.mockRestore();
     }
   });
 });

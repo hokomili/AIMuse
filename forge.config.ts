@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import soundFontManifest from './build/soundfonts/manifest.json';
 import type { ForgeConfig } from '@electron-forge/shared-types';
 import { MakerSquirrel } from '@electron-forge/maker-squirrel';
@@ -7,18 +7,27 @@ import { MakerZIP } from '@electron-forge/maker-zip';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { windowsInstallerVendor, windowsPackageCopy } from './scripts/windows-package-copy.mjs';
+import { assertMacDevelopmentTarget, assertMacMakeAllowed, packageOutput } from './scripts/package-output.mjs';
 
 const macosDeveloperIdentity = process.env.AIMUSE_MACOS_SIGN_IDENTITY;
 const macosSigningIdentity = macosDeveloperIdentity || '-';
+// Packager 18.4.4 consumes this flag before calling osx-sign. Its published
+// OsxSignOptions type only lists options that reach the lower-level signer.
+const signingFailurePolicy = { continueOnError: false } as const;
 const macosAdHocSigning = !macosDeveloperIdentity;
 const macosEntitlements = resolve('build', 'entitlements.mac.plist');
+const nativeEntitlements = resolve('build', 'entitlements.mac.native.plist');
 const macosInheritedEntitlements = resolve('build', 'entitlements.mac.inherit.plist');
 const macosDevelopmentEntitlements = resolve('build', 'entitlements.mac.development.plist');
 const macosDevelopmentInheritedEntitlements = resolve('build', 'entitlements.mac.development.inherit.plist');
 const nativeDistribution = resolve(process.env.AIMUSE_NATIVE_DIST_DIR || 'native/dist/native');
-const macosNotarization = macosDeveloperIdentity && process.env.AIMUSE_APPLE_ID && process.env.AIMUSE_APPLE_APP_PASSWORD && process.env.AIMUSE_APPLE_TEAM_ID
-  ? { appleId: process.env.AIMUSE_APPLE_ID, appleIdPassword: process.env.AIMUSE_APPLE_APP_PASSWORD, teamId: process.env.AIMUSE_APPLE_TEAM_ID }
-  : undefined;
+const notaryProfile = process.env.AIMUSE_NOTARY_PROFILE;
+const macosNotarization = macosDeveloperIdentity && notaryProfile
+  ? { keychainProfile: notaryProfile, keychain: process.env.AIMUSE_NOTARY_KEYCHAIN }
+  : macosDeveloperIdentity && process.env.AIMUSE_APPLE_ID && process.env.AIMUSE_APPLE_APP_PASSWORD && process.env.AIMUSE_APPLE_TEAM_ID
+    ? { appleId: process.env.AIMUSE_APPLE_ID, appleIdPassword: process.env.AIMUSE_APPLE_APP_PASSWORD, teamId: process.env.AIMUSE_APPLE_TEAM_ID }
+    : undefined;
 let activeMacPackageArchitecture: string | undefined;
 
 function requiredMacArchitectures(architecture: string): string[] {
@@ -66,11 +75,32 @@ function removeUnusedMacUsageDescriptions(buildPath: string): void {
   }
 }
 
+// The stock NuGet template omits these files from Electron's root. Preserve
+// them alongside the standard files and keep the installer payload verifiable.
+function windowsInstaller(arch: string) {
+  const app = resolve(packageOutput(), 'AIMuse-win32-' + arch);
+  const additionalFiles = ['LICENSES.chromium.html', 'version']
+    .filter(name => existsSync(resolve(app, name)))
+    .map(src => ({ src, target: 'lib\\net45\\' + src }));
+  const vendorDirectory = windowsInstallerVendor(process.cwd(), packageOutput());
+  return { name: 'aimuse', setupExe: 'AIMuse-Setup.exe', additionalFiles, vendorDirectory };
+}
+
+const packageCopy = windowsPackageCopy();
 const config: ForgeConfig = {
-  outDir: resolve(process.env.AIMUSE_FORGE_OUT_DIR || 'out'),
+  outDir: packageOutput(),
   packagerConfig: {
     asar: true,
     prune: false,
+    beforeCopy: [(buildPath, _electronVersion, platform, _architecture, callback) => {
+      try {
+        if (platform === 'win32') packageCopy.enter(buildPath);
+      } catch (error) {
+        callback(error as Error);
+        return;
+      }
+      callback();
+    }],
     executableName: 'AIMuse',
     appBundleId: 'com.aimuse.app',
     helperBundleId: 'com.aimuse.app.helper',
@@ -96,13 +126,18 @@ const config: ForgeConfig = {
     ...(process.platform === 'darwin' ? {
       osxSign: {
         identity: macosSigningIdentity,
+        ...(macosDeveloperIdentity && notaryProfile && process.env.AIMUSE_NOTARY_KEYCHAIN
+          ? { keychain: process.env.AIMUSE_NOTARY_KEYCHAIN } : {}),
         identityValidation: !macosAdHocSigning,
+        ...signingFailurePolicy,
         preAutoEntitlements: false,
         preEmbedProvisioningProfile: false,
         optionsForFile: (filePath: string) => ({
-          entitlements: filePath.endsWith('AIMuse.app')
-            ? macosAdHocSigning ? macosDevelopmentEntitlements : macosEntitlements
-            : macosAdHocSigning ? macosDevelopmentInheritedEntitlements : macosInheritedEntitlements,
+          entitlements: !macosAdHocSigning && filePath.includes('/Contents/Resources/native/')
+            ? nativeEntitlements
+            : filePath.endsWith('AIMuse.app')
+              ? macosAdHocSigning ? macosDevelopmentEntitlements : macosEntitlements
+              : macosAdHocSigning ? macosDevelopmentInheritedEntitlements : macosInheritedEntitlements,
           hardenedRuntime: true,
           ...(macosAdHocSigning ? { timestamp: 'none' } : {}),
         }),
@@ -111,17 +146,22 @@ const config: ForgeConfig = {
     ...(macosNotarization ? { osxNotarize: macosNotarization } : {}),
   },
   rebuildConfig: { onlyModules: [] },
-  makers: [new MakerSquirrel({ name: 'aimuse', setupExe: 'AIMuse-Setup.exe' }), new MakerZIP({}, ['win32', 'darwin'])],
+  makers: [new MakerSquirrel(windowsInstaller), new MakerZIP({}, ['win32', 'darwin'])],
   hooks: {
+    preMake: async () => {
+      if (process.platform === 'darwin') assertMacMakeAllowed();
+    },
     prePackage: async (_config, platform, architecture) => {
       validateSoundFontResources(resolve('build', 'soundfonts'));
       if (platform !== 'darwin') return;
       if (process.platform !== 'darwin') throw new Error('macOS native package assets must be built on Darwin.');
+      if (!process.env.AIMUSE_FORMAL_RUN_ROOT) assertMacDevelopmentTarget({ output: _config.outDir || packageOutput(), architecture });
       requiredMacArchitectures(architecture);
       activeMacPackageArchitecture = architecture;
       runRequired(process.execPath, [resolve('scripts', 'native-build.mjs'), 'build', `--arch=${architecture}`], `Could not build ${architecture} macOS native package assets`);
     },
     packageAfterCopy: async (_config, buildPath, _electronVersion, platform) => {
+      if (platform === 'win32') packageCopy.restore(buildPath);
       if (platform !== 'win32' && platform !== 'darwin') throw new Error(`AIMuse package hardening is unsupported on ${platform}.`);
       if (platform === 'darwin') {
         removeUnusedMacUsageDescriptions(buildPath);

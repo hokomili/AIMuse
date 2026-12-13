@@ -3,28 +3,32 @@ import { ticksToSamples, type AIMuseProject, type Device, type MidiClip } from '
 import { SOUNDFONT_CONTROLLERS } from '../common/soundfont-library';
 import { UnsupportedAudioRenderError } from './audio-render-error';
 import { gainFromDb, parameter, type Stereo } from './render-dsp';
+import type { DeviceAutomationContext } from './render-automation';
+import { orderedMidiBends, orderedMidiControls } from '../common/midi-event-order';
 
 interface Event { frame: number; priority: number; apply(synth: SpessaSynthProcessor): void }
 
 /** A clip owns its voices/controllers; each loop restarts them. Tails are bounded
  * by the clip/loop end, matching the other instrument's rendering contract. */
-export async function renderSoundFontClip(project: AIMuseProject, clip: MidiClip, data: Stereo, device: Device, bank: BasicSoundBank, fade: (frame: number) => number): Promise<void> {
+export async function renderSoundFontClip(project: AIMuseProject, clip: MidiClip, data: Stereo, device: Device, bank: BasicSoundBank, fade: (frame: number) => number, automation?: DeviceAutomationContext): Promise<void> {
   const settings = device.soundfont!;
   const preset = bank.presets.find((value) => value.program === settings.program && (value.isGMGSDrum ? 128 : value.bankMSB) === settings.bank && value.bankLSB === 0);
   if (!preset) throw new UnsupportedAudioRenderError(`${device.name}: SoundFont bank ${settings.bank}, program ${settings.program} is missing. Select an available preset.`);
   for (const event of Object.values(clip.controls)) if (!SOUNDFONT_CONTROLLERS.some((value) => value === event.controller)) throw new UnsupportedAudioRenderError(`${clip.name}: SoundFont supports CC1, CC7, CC10, CC11 and CC64; controller ${event.controller} is unavailable.`);
+  const controls = orderedMidiControls(clip); const bends = orderedMidiBends(clip);
   for (const note of Object.values(clip.notes)) if (note.probability > 0 && note.probability < 1) throw new UnsupportedAudioRenderError(`${clip.name}: fractional note probability is unavailable.`);
   const fs = project.settings.sampleRate;
   const length = clip.loopEnabled ? clip.loopLengthTicks! : clip.durationTicks;
-  const gain = gainFromDb(clip.gainDb + parameter(device, 'gain', 0));
+  const staticGain = parameter(device, 'gain', 0); const readGain = automation?.readers.gain;
+  let gainDb = staticGain; let gain = gainFromDb(clip.gainDb + gainDb);
   for (let offset = 0; offset < clip.durationTicks; offset += length) {
     const base = clip.startTick + offset; const start = ticksToSamples(project, base);
     if (start >= data[0].length) break;
     const endTick = Math.min(base + length, clip.startTick + clip.durationTicks);
     const end = Math.min(data[0].length, ticksToSamples(project, endTick));
     const events: Event[] = [];
-    for (const event of Object.values(clip.controls)) if (event.tick < endTick - base) events.push({ frame: ticksToSamples(project, base + event.tick), priority: 0, apply: (synth) => synth.controllerChange(event.channel, event.controller as MIDIController, Math.round(event.value * 127)) });
-    for (const event of Object.values(clip.pitchBends)) if (event.tick < endTick - base) events.push({ frame: ticksToSamples(project, base + event.tick), priority: 0, apply: (synth) => synth.pitchWheel(event.channel, Math.round(8192 + event.value * (event.value < 0 ? 8192 : 8191))) });
+    for (const event of controls) if (event.tick < endTick - base) events.push({ frame: ticksToSamples(project, base + event.tick), priority: 0, apply: (synth) => synth.controllerChange(event.channel, event.controller as MIDIController, Math.round(event.value * 127)) });
+    for (const event of bends) if (event.tick < endTick - base) events.push({ frame: ticksToSamples(project, base + event.tick), priority: 0, apply: (synth) => synth.pitchWheel(event.channel, Math.round(8192 + event.value * (event.value < 0 ? 8192 : 8191))) });
     for (const note of Object.values(clip.notes)) {
       if (!note.probability || !note.velocity || note.startTick >= endTick - base) continue;
       const on = ticksToSamples(project, base + note.startTick);
@@ -56,7 +60,14 @@ export async function renderSoundFontClip(project: AIMuseProject, clip: MidiClip
         }
         const count = Math.min(128, end - frame, eventIndex < events.length ? events[eventIndex].frame - frame : 128);
         left.fill(0); right.fill(0); synth.process(left, right, 0, count);
-        for (let i = 0; i < count; i += 1) { const level = gain * fade(frame + i); data[0][frame + i] += left[i] * level; data[1][frame + i] += right[i] * level; }
+        for (let i = 0; i < count; i += 1) {
+          // Clip buffers and lane readers share absolute project frames, even when
+          // clip order revisits earlier times. Gain belongs before track effects.
+          const absoluteFrame = frame + i;
+          const current = readGain ? readGain(absoluteFrame, automation!.tickAt(absoluteFrame)) ?? staticGain : staticGain;
+          if (current !== gainDb) { gainDb = current; gain = gainFromDb(clip.gainDb + gainDb); }
+          const level = gain * fade(absoluteFrame); data[0][absoluteFrame] += left[i] * level; data[1][absoluteFrame] += right[i] * level;
+        }
         frame += count;
       }
     } finally {

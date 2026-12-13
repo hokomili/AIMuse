@@ -1,10 +1,23 @@
 # AIMuse
 
-Agent startup: read [AGENTS.md](AGENTS.md) before repository discovery. The live [AIMuse shared context](../Secretary/shared/projects/aimuse.md) maintains current intentions, accepted decisions and work status; detailed specifications and dated evidence remain in this repository.
+AIMuse is a desktop music and sound design workstation. Work in the editor, compose and render from the [command line](docs/CLI.md), or share the current project with a live CLI or MCP client. The engine owns playback, rendering, files, history and human edit locks. External agents supply the musical ideas.
 
-AIMuse is a native, agent-driven, Windows-first music and sound-design workstation. One canonical engine serves both an attachable Electron editor and authenticated external MCP clients, so a creator can work directly while an agent observes and edits the same project. AIMuse is not a built-in generative-content platform: it ships no external generation-provider adapter, provider credential store, generation job, or generation UI. External agents may create material with capabilities they control, then use AIMuse's ordinary import and editing tools.
+`0.1.0-rc.3` targets Apple Silicon Macs and Windows 11 x64. Windows downloads for this prerelease will be unsigned. Verify the published SHA-256 checksums before installation. See the [prerelease notes](docs/RC3.md) for project compatibility, platform requirements and limitations.
 
-The repository targets **`0.1.0-rc.1`**, the first composition/export release candidate. Independent acceptance and publication are still pending. Recording, physical MIDI input/output and third-party plug-in hosting are planned for later development. See [the RC1 scope](docs/RELEASE_SCOPE.md) and [feature tracker](docs/FEATURE_TRACKER.md) for supported behavior and remaining release requirements.
+## Start making music
+
+- **In the editor** choose **New song → Draw notes**. Click for one grid step or drag for a longer note. Escape cancels before release. Choose **Select** for a marquee, or **Add note** for precise numbers. Maximize the lower editor to see bar numbers and pitch names.
+- **For a starting arrangement** open **Starters**, pick a pattern, choose a position and select **Insert starter**. Each part stays editable. The sun or moon in the title bar switches themes. Press **⌘K** or **Ctrl+K** to add another part, open the mixer, find a device panel, inspect agent jobs or reach export.
+- **For sound design** choose **New SFX project**. Try **Starters → Crystal pickup** to create an editable synth cue with WAV variations, or import a sound and set its range yourself.
+- **Agents use the [CLI](docs/CLI.md) by default.** Check `aimuse --where`, then use `aimuse --project "/path/to/project" stream` for project work or `aimuse --personal stream` for personal work. Substitute `tools` for `stream` to list commands. From source use Node 24 and `npm run -s cli -- --where`.
+- **For the user's open project** use `aimuse --personal --live stream`. Read `status` first and keep that stream for edits, undo and jobs. Inspect uncertain edits before retrying.
+- **For [MCP compatibility](docs/MCP.md)** use **Agents → Connect an external agent** when requested or required by a client. Existing RC1 consumer workflows stay on their locked build.
+
+## Work on AIMuse
+
+Read the [contributor workflow](docs/CONTRIBUTING.md). The local maintainer guide and historical links into `test-results/` are outside this repository. Use Node 24. Preview affected checks with `npm run test:plan`, run them with `npm test`, or include static and native checks with `npm run verify`. Finish changes with focused evidence, for example `npm run focus -- tests/main/mcp-host.test.ts "musical score"`. Only a release task needs the [formal procedure](docs/TESTING.md).
+
+The development source includes the new editor, standalone CLI and MCP workflows. Existing consumers still use the immutable RC1 package. The [internal RC2 scope](docs/RELEASE_SCOPE.md) and its [preparation matrix](docs/RC2_PREPARATION_MATRIX.md) describe a separate release effort. No new release is certified.
 
 ## What works now
 
@@ -23,19 +36,19 @@ Requirements:
 
 - Node.js 24.x. `.nvmrc` is authoritative and scripts fail early on other majors.
 - npm 11.x.
-- Visual Studio 2022 Build Tools with Desktop development with C++ and CMake.
+- Visual Studio 2022 or 2026 with Desktop development with C++, CMake and the Windows SDK C++/WinRT projection. The September 22 Windows owner build used the installed 2026 toolchain.
 - Network access on the first native build, or a pre-populated CMake FetchContent cache, for the pinned miniaudio revision.
 
 ```powershell
 node scripts/npm-node24.mjs ci
-node scripts/npm-node24.mjs run test:level1:auto
+node scripts/npm-node24.mjs run package
 ```
 
-The packaged app is written to the explicitly selected Forge output (`out\AIMuse-win32-x64` for ordinary development and the protected formal root for formal QA). Before Formal Level 1/2 automation, the caller publishes one schema-2 manifest binding only the tracked source allowlist plus exact Node/npm/direct native/platform tool bytes, a clean logical dependency graph, and byte inventories for the complete installed JavaScript dependency tree, npm runtime, CMake runtime, workspace package target and required platform tool support. Vite/Vitest environment-file discovery is disabled, Vite public-directory and PostCSS-config discovery are disabled, caches use the declared isolated cache root, and Forge's `.vite` staging directory must be absent before declaration and automation. The same manifest binds a clean pinned miniaudio tree copied into the protected root, isolated configuration/environment, fresh native build/dist paths and control programs. A separately pinned execution witness owns every command receipt and raw log; the package producer publishes no command or acceptance verdict. The caller-pinned automated verifier can derive only `AUTOMATED_GATES_PASS`. Level 2 adds the exact packaged Playwright regression, but only the final certifier may derive Level 2 `PASS`, and only after a distinct Astra/high task binds the complete isolated MCP, native Computer Use, bidirectional cross-surface, case-exclusive review evidence, cleanup and post-stop package evidence required by [TESTING.md](docs/TESTING.md). Level 3 additionally builds release artifacts, performance evidence, checksums and license reports.
+Ordinary Windows packages go to `out\AIMuse-win32-x64`. The [development package guide](docs/DEVELOPMENT.md) describes the single Mac slot and consumer lock. [Formal verification](docs/TESTING.md) has separate package ownership, identity and evidence rules.
 
 ## Prepare on macOS
 
-The repository has an executable macOS development lane. On a macOS host, use `nvm install`, `nvm use`, `npm ci`, then `npm test` and `npm run verify:macos`; run `npm run macos:coreaudio-smoke` from a real user session for bounded shared-device soak/restart evidence, and `npm run package` for a verified local `out/AIMuse-darwin-<arch>/AIMuse.app`. The ordinary test entry point preserves the full Windows suite while routing exactly the sealed Windows-only partition away from Darwin. The exact arm64 development subject earned independent macOS Level 2 on 2026-08-10, including native Computer Use and both MCP/UI directions. This is not a release certificate: the app remains ad-hoc signed and not notarized; physical hot-plug evidence, SDK-backed plug-in hosting, compressed decode/export, x64-hardware/universal per-slice runtime, Developer ID/Gatekeeper/notarization/stapling and Level 3 remain unearned. See [macOS development](docs/MACOS_DEVELOPMENT.md) and the [macOS gate matrix](docs/MACOS_GATE_MATRIX.md).
+Use Node 24 and npm 11. Install with `npm ci` on a fresh checkout or after a lockfile change. Use the [focused development loop](docs/CONTRIBUTING.md#finish-a-change) and consult [macOS development](docs/MACOS_DEVELOPMENT.md) for native prerequisites. Packaging requires a development need. Native device checks, desktop control, distribution signing and notarization have separate scope.
 
 ## Lifecycle
 
@@ -45,20 +58,25 @@ The repository has an executable macOS development lane. On a macOS host, use `n
 .\out\AIMuse-win32-x64\AIMuse.exe --quit-engine
 ```
 
+A headless launch accepts direct CLI connections by default. Use `--with-mcp` when a client needs the bridge. A normal graphical launch supports both. The release harness explicitly requests MCP credentials where required.
+
 Autonomous bootstrap can additionally use repeatable `--trust-folder=C:\absolute\folder` flags and `--authority-policy=C:\absolute\policy.json`. Use **Agents → Connect an external agent** once to copy the selected client's static stdio launcher settings. Those settings contain no bearer or per-launch value and pass only the intended engine profile; they never supply Chromium `--user-data-dir`. The AIMuse entry derives a deterministic sibling, creates only its final directory, rejects link/reparse/case aliases through canonical path and filesystem identity checks, and revalidates it around `app.setPath`, so accepted state cannot share the GUI/headless profile; macOS bridge activation is prohibited before validation and an unsafe entry exits immediately. The bridge can wait for the app, privately discovers the current PID/instance-bound engine authority, recovers a failed notification stream on the next client message, and reconnects automatically after GUI or headless restarts. No client-config rewrite, settings visit, password, Keychain, DPAPI, libsecret, Electron `safeStorage`, or other persistent protected-secret backend participates. AIMuse never edits third-party client configuration. A fresh relocated arm64 development package passed a real stdio-client headless lifecycle with static configuration, simultaneous clients, long idle, death and graceful restarts, stale-use rejection, private-state checks, exact-package alias refusal and zero survivors. A later fresh package also passed native macOS presentation: `--headless` stays out of Dock/app-switcher presentation through ordinary reopen, an exact profile-bound show attaches one editor, close detaches back to background operation, reattach succeeds, and terminal quit leaves no job-owned app/helper/native process. Ordinary interactive launch still opens one foreground editor. Real playback/recording quality, changed-byte non-macOS packages and distribution acceptance remain open.
 
-On macOS, invoke the packaged executable inside the app bundle when passing lifecycle flags:
+On macOS, invoke the packaged executable inside the app bundle when passing lifecycle flags. These examples use the default slot; if `aimuse.macDevelopmentSlot` is set, use that directory instead:
 
 ```sh
-./out/AIMuse-darwin-arm64/AIMuse.app/Contents/MacOS/AIMuse
-./out/AIMuse-darwin-arm64/AIMuse.app/Contents/MacOS/AIMuse --headless
-./out/AIMuse-darwin-arm64/AIMuse.app/Contents/MacOS/AIMuse --quit-engine
+"$HOME/Library/Caches/AIMuse/development/AIMuse-darwin-arm64/AIMuse.app/Contents/MacOS/AIMuse"
+"$HOME/Library/Caches/AIMuse/development/AIMuse-darwin-arm64/AIMuse.app/Contents/MacOS/AIMuse" --headless
+"$HOME/Library/Caches/AIMuse/development/AIMuse-darwin-arm64/AIMuse.app/Contents/MacOS/AIMuse" --quit-engine
 ```
 
 ## Documentation
 
+- [Contributor workflow and focused development recipes](docs/CONTRIBUTING.md)
+- [Troubleshooting source checks and editor behavior](docs/TROUBLESHOOTING.md)
 - [Architecture](docs/ARCHITECTURE.md)
-- [MCP interface](docs/MCP.md)
+- [Agent CLI and profiles](docs/CLI.md)
+- [MCP compatibility](docs/MCP.md)
 - [Authority and approvals](docs/AUTHORITY.md)
 - [Feature and parity tracker](docs/FEATURE_TRACKER.md)
 - [Human/agent parity audit](docs/PARITY_AUDIT.md)

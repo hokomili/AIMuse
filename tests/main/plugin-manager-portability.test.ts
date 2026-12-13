@@ -1,8 +1,15 @@
-import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { findPluginCandidates, pluginBinaryFor, standardPluginRoots } from '../../src/main/plugin-manager';
+
+// Windows ignores the execute bit. Exercise the access-denied branch there
+// with the same bundle, and check real file permissions on macOS.
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, access: vi.fn(fs.access) };
+});
 
 const roots: string[] = [];
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
@@ -10,10 +17,10 @@ afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recur
 describe('plug-in manager platform layouts', () => {
   it('uses macOS system and user VST3/CLAP roots while retaining Windows roots', () => {
     expect(standardPluginRoots('darwin', '/Users/test', {})).toEqual([
-      '/Library/Audio/Plug-Ins/VST3',
-      '/Users/test/Library/Audio/Plug-Ins/VST3',
-      '/Library/Audio/Plug-Ins/CLAP',
-      '/Users/test/Library/Audio/Plug-Ins/CLAP',
+      resolve('/Library/Audio/Plug-Ins/VST3'),
+      resolve('/Users/test/Library/Audio/Plug-Ins/VST3'),
+      resolve('/Library/Audio/Plug-Ins/CLAP'),
+      resolve('/Users/test/Library/Audio/Plug-Ins/CLAP'),
     ]);
     expect(standardPluginRoots('win32', '/unused', { ProgramFiles: 'C:\\Program Files', LOCALAPPDATA: 'C:\\Users\\test\\AppData\\Local' })).toEqual([
       resolve('C:\\Program Files', 'Common Files', 'VST3'),
@@ -52,6 +59,10 @@ describe('plug-in manager platform layouts', () => {
     const nonExecutable = join(root, 'Unsafe.vst3');
     await mkdir(join(nonExecutable, 'Contents', 'MacOS'), { recursive: true });
     await writeFile(join(nonExecutable, 'Contents', 'MacOS', 'Unsafe'), 'not-executable', { mode: 0o600 });
+    if (process.platform === 'win32') {
+      const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      vi.mocked(access).mockImplementationOnce(fs.access).mockRejectedValueOnce(Object.assign(new Error('Access denied'), { code: 'EACCES' }));
+    }
     await expect(pluginBinaryFor(nonExecutable, 'darwin')).rejects.toThrow('not executable');
 
     const ambiguous = join(root, 'Ambiguous.vst3');

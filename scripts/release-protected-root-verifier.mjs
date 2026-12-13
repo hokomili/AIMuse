@@ -22,17 +22,29 @@ function currentWindowsSid() {
   if (!sid) throw new Error('Unable to identify the verifier Windows user SID.');
   return sid;
 }
-function inspectWindowsAcl(path) {
+// One PowerShell process per inspection. Every ACL stays bound to its exact
+// path and is read afresh, including for a second check of the same package.
+function inspectWindowsAcls(paths) {
   const script = [
-    '$acl = Get-Acl -LiteralPath $env:AIMUSE_RELEASE_EVIDENCE_ACL_PATH',
-    '$owner = (New-Object System.Security.Principal.NTAccount($acl.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value',
-    '$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { [pscustomobject]@{ sid = $_.IdentityReference.Value; type = $_.AccessControlType.ToString(); inherited = $_.IsInherited; rights = $_.FileSystemRights.ToString() } })',
-    '[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; ownerSid = $owner; rules = $rules } | ConvertTo-Json -Compress -Depth 5',
-  ].join('; ');
-  return JSON.parse(run(windowsPowerShell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { AIMUSE_RELEASE_EVIDENCE_ACL_PATH: path }));
+    "$ErrorActionPreference = 'Stop'",
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$results = foreach ($item in (ConvertFrom-Json -InputObject $env:AIMUSE_RELEASE_EVIDENCE_ACL_PATHS)) {',
+    '  $acl = Get-Acl -LiteralPath $item',
+    '  $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+    '  $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { [pscustomobject]@{ sid = $_.IdentityReference.Value; type = $_.AccessControlType.ToString(); inherited = $_.IsInherited; rights = $_.FileSystemRights.ToString() } })',
+    '  [pscustomobject]@{ path = $item; protected = $acl.AreAccessRulesProtected; ownerSid = $owner; rules = $rules }',
+    '}',
+    'ConvertTo-Json -InputObject @($results) -Compress -Depth 5',
+  ].join('\n');
+  const records = JSON.parse(run(windowsPowerShell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    AIMUSE_RELEASE_EVIDENCE_ACL_PATHS: JSON.stringify(paths),
+  }));
+  if (!Array.isArray(records) || records.length !== paths.length || records.some((record, index) => record?.path !== paths[index])) {
+    throw new Error('The Windows ACL inspection did not return the exact requested evidence paths.');
+  }
+  return records;
 }
-function assertWindowsAcl(path, currentSid, requireProtected) {
-  const acl = inspectWindowsAcl(path);
+function assertWindowsAcl(path, currentSid, requireProtected, acl) {
   const allowed = new Set([currentSid, WINDOWS_SYSTEM_SID, WINDOWS_ADMINISTRATORS_SID]);
   if (String(acl.ownerSid).toUpperCase() !== currentSid) throw new Error(`Protected evidence path is not owned by the verifier user: ${path}`);
   if (requireProtected && acl.protected !== true) throw new Error(`Formal run root still inherits Windows access rules: ${path}`);
@@ -52,8 +64,7 @@ async function inspectPath(path, canonicalRoot, options) {
   if (info.isSymbolicLink() || (options.directory ? !info.isDirectory() : !info.isFile())) throw new Error(`Protected evidence path has the wrong filesystem type: ${path}`);
   const canonicalPath = await realpath(path);
   if (path !== options.root && !strictChild(canonicalRoot, canonicalPath)) throw new Error(`Protected evidence path escapes its formal root: ${path}`);
-  if (process.platform === 'win32') assertWindowsAcl(path, options.currentSid, options.requireProtected);
-  else {
+  if (process.platform !== 'win32') {
     if (typeof process.getuid === 'function' && info.uid !== process.getuid()) throw new Error(`Protected evidence path is not owned by the verifier user: ${path}`);
     if ((info.mode & 0o077) !== 0) throw new Error(`Protected evidence path is group/world accessible: ${path}`);
   }
@@ -62,12 +73,24 @@ async function inspectPath(path, canonicalRoot, options) {
 
 export async function inspectProtectedDirectory({ directory } = {}) {
   if (!directory) throw new Error('A protected directory is required.');
-  const root = resolve(directory);
+  return inspectDirectory(resolve(directory), []);
+}
+
+async function inspectDirectory(root, files) {
   const preliminary = await lstat(root);
   if (!preliminary.isDirectory() || preliminary.isSymbolicLink()) throw new Error('The protected directory must be a real directory.');
   const canonicalRoot = await realpath(root);
-  const currentSid = process.platform === 'win32' ? currentWindowsSid() : undefined;
-  const inspectedRoot = await inspectPath(root, canonicalRoot, { root, directory: true, currentSid, requireProtected: true });
+  const inspectedRoot = await inspectPath(root, canonicalRoot, { root, directory: true });
+  for (const path of files) {
+    if (!strictChild(root, path)) throw new Error(`Protected evidence file is outside the formal run root: ${path}`);
+    await inspectPath(path, canonicalRoot, { root, directory: false });
+  }
+  if (process.platform === 'win32') {
+    const currentSid = currentWindowsSid();
+    const paths = [root, ...files];
+    const records = inspectWindowsAcls(paths);
+    paths.forEach((path, index) => assertWindowsAcl(path, currentSid, index === 0, records[index]));
+  }
   return {
     root,
     identity: { version: 1, canonicalPath: canonicalRoot, device: String(inspectedRoot.info.dev), inode: String(inspectedRoot.info.ino) },
@@ -81,13 +104,5 @@ export async function inspectProtectedRunRoot({ workspace = process.cwd(), forma
   const root = resolve(formalRunRoot);
   const evidenceRoot = resolve(workspace, 'test-results');
   if (!strictChild(evidenceRoot, root)) throw new Error('The formal run root is outside the existing test-results protection boundary.');
-  const protectedRoot = await inspectProtectedDirectory({ directory: root });
-  const canonicalRoot = protectedRoot.identity.canonicalPath;
-  const currentSid = process.platform === 'win32' ? currentWindowsSid() : undefined;
-  for (const value of paths) {
-    const path = resolve(value);
-    if (!strictChild(root, path)) throw new Error(`Protected evidence file is outside the formal run root: ${path}`);
-    await inspectPath(path, canonicalRoot, { root, directory: false, currentSid, requireProtected: false });
-  }
-  return protectedRoot;
+  return inspectDirectory(root, paths.map(value => resolve(value)));
 }

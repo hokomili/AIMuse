@@ -1,3 +1,4 @@
+import { distributionEnvironment, assertScopeSelection, releaseSchemaVersion, releaseStages } from './release-scope.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
@@ -41,11 +42,9 @@ async function assertFileIdentity(declaration, label) {
   if (!info.isFile() || info.size !== declaration.bytes || await sha256File(canonical) !== assertSha256(declaration.sha256, `${label} digest`)) throw new Error(`${label} bytes drifted from declared inputs.`);
   return canonical;
 }
-function stagePlan(contract, level) {
+function stagePlan(contract, inputs) {
   if (contract?.schemaVersion !== 2 || contract.kind !== 'aimuse-formal-release-contract' || !Array.isArray(contract.stages?.base) || !Array.isArray(contract.schemaFields?.executionReceiptBase)) throw new Error('Formal release contract schema is unsupported.');
-  if (level === 1) return [...contract.stages.base];
-  if (level === 2 && Array.isArray(contract.stages.level2)) return [...contract.stages.base, ...contract.stages.level2];
-  throw new Error(`Formal release contract does not support Level ${level}.`);
+  return releaseStages(contract, inputs.level, inputs.scopeSelection?.id);
 }
 function parseCli(arguments_) {
   const values = new Map();
@@ -61,14 +60,15 @@ function parseCli(arguments_) {
   return values;
 }
 function required(values, key) { const value = values.get(key); if (!value) throw new Error(`--${key} is required.`); return value; }
-function environmentFor(inputs, subject) {
+function environmentFor(inputs, subject, inputPath, inputDigest, stageId) {
   const environment = {
     ...inputs.executionEnvironment,
+    ...distributionEnvironment(inputs, stageId),
     AIMUSE_FORMAL_RUN_ROOT: inputs.paths.formalRunRoot,
     AIMUSE_FORGE_OUT_DIR: inputs.paths.forgeOutDirectory,
     AIMUSE_PLAYWRIGHT_E2E_OUTPUT_DIR: inputs.paths.packagedPlaywrightOutput,
-    AIMUSE_RENDERER_PLAYWRIGHT_OUTPUT_DIR: inputs.paths.rendererPlaywrightOutput,
     AIMUSE_NPM_CLI: inputs.toolchain.externalTools.npm.canonicalPath,
+    ...(inputs.level === 3 ? { AIMUSE_RELEASE_INPUTS_MANIFEST: inputPath, AIMUSE_RELEASE_INPUTS_SHA256: inputDigest } : {}),
   };
   delete environment.AIMUSE_PACKAGE_SUBJECT_MANIFEST;
   delete environment.AIMUSE_PACKAGE_SUBJECT_MANIFEST_SHA256;
@@ -91,7 +91,8 @@ async function runObserved(command, arguments_, options) {
     child.stdout.on('data', (chunk) => { stdout.push(chunk); process.stdout.write(chunk); });
     child.stderr.on('data', (chunk) => { stderr.push(chunk); process.stderr.write(chunk); });
     child.once('error', reject);
-    child.once('exit', (exitCode, signal) => resolvePromise({
+    // The process may exit while its final output is still in the pipes.
+    child.once('close', (exitCode, signal) => resolvePromise({
       childPid: child.pid,
       startedAt: startedAt.toISOString(),
       finishedAt: new Date().toISOString(),
@@ -114,7 +115,7 @@ export async function witnessReleaseCommand({
   const inputDigest = sha256Bytes(inputBytes);
   if (inputDigest !== assertSha256(expectedDeclaredInputsSha256, 'Declared release input digest')) throw new Error('Declared release input bytes drifted before witnessed execution.');
   const inputs = JSON.parse(inputBytes.toString('utf8'));
-  if (inputs?.schemaVersion !== 2 || inputs.kind !== 'aimuse-declared-release-inputs' || inputs.acceptanceVerdict !== null) throw new Error('Declared release input schema is unsupported.');
+  if (inputs?.schemaVersion !== releaseSchemaVersion(inputs.level) || inputs.kind !== 'aimuse-declared-release-inputs' || inputs.acceptanceVerdict !== null) throw new Error('Declared release input schema is unsupported.');
   const runRoot = resolve(inputs.paths?.formalRunRoot ?? '');
   const workspace = resolve(inputs.paths?.workspace ?? '');
   if (!strictChild(runRoot, inputPath) || !strictChild(workspace, runRoot)) throw new Error('Declared release inputs escaped their workspace/run boundary.');
@@ -122,7 +123,8 @@ export async function witnessReleaseCommand({
   const contractBytes = await readFile(contractPath);
   if (contractBytes.length !== inputs.contract?.bytes || sha256Bytes(contractBytes) !== assertSha256(inputs.contract?.sha256, 'Release contract digest')) throw new Error('Formal release contract drifted from declared inputs.');
   const contract = JSON.parse(contractBytes.toString('utf8'));
-  const plan = stagePlan(contract, inputs.level);
+  const plan = stagePlan(contract, inputs);
+  assertScopeSelection(inputs, contract);
   const stageIndex = plan.findIndex((stage) => stage.id === stageId);
   if (stageIndex < 0) throw new Error(`Execution stage is not declared for Level ${inputs.level}: ${stageId}`);
   const stage = plan[stageIndex];
@@ -161,7 +163,7 @@ export async function witnessReleaseCommand({
   } else {
     throw new Error(`Unsupported release command type for ${stageId}.`);
   }
-  const environment = environmentFor(inputs, subject);
+  const environment = environmentFor(inputs, subject, inputPath, inputDigest, stageId);
   const observed = await execute(command, arguments_, { cwd: workspace, env: environment });
   const prefix = `${String(stageIndex + 1).padStart(2, '0')}-${stageId}`;
   const stdoutArtifact = await publish(join(runRoot, 'execution', `${prefix}.stdout.log`), observed.stdout);

@@ -6,6 +6,7 @@ import {
   createProject,
   nowIso,
   validateProjectIntegrity,
+  validateTransaction,
   type Actor,
   type AIMuseProject,
   type ProjectOperation,
@@ -36,6 +37,39 @@ function setAndVerifyInverse(project: AIMuseProject, lyrics: string, actor: Acto
 }
 
 describe('lyrics integrity', () => {
+  it('guards exact text independently from unrelated project revisions and remains invertible', () => {
+    let project = createProject('song'); project.lyrics = '  Verse\n雪  ';
+    project = applyProjectTransaction(project, { ...transaction(project.id, '', AGENT), operations: [{ kind: 'track.update', trackId: project.trackOrder[0], changes: { gainDb: -3 }, expectedRevision: 0 }] }).project;
+    const result = applyProjectTransaction(project, { ...transaction(project.id, '', AGENT), operations: [{ kind: 'lyrics.set', lyrics: '  Refrain\n雪  ', expectedLyrics: project.lyrics }] });
+    expect(result.project.lyrics).toBe('  Refrain\n雪  '); expect(result.project.tracks[project.trackOrder[0]].gainDb).toBe(-3);
+    expect(semanticProject(applyHistoryPatches(result.project, result.inversePatches, AGENT, 'Undo guarded lyrics', 'undo'))).toEqual(semanticProject(project));
+  });
+
+  it('rejects stale or whitespace-different text and rolls back earlier operations atomically', () => {
+    const original = createProject('song'); const project = applyProjectTransaction(original, transaction(original.id, 'Peer lyrics\n', REVIEWER)).project; const before = structuredClone(project);
+    for (const expectedLyrics of ['', 'Peer lyrics']) expect(() => applyProjectTransaction(project, { ...transaction(project.id, 'Overwrite', AGENT), operations: [{ kind: 'track.update', trackId: project.trackOrder[0], changes: { gainDb: -9 }, expectedRevision: 0 }, { kind: 'lyrics.set', lyrics: 'Overwrite', expectedLyrics }] })).toThrow(/Shared lyrics changed/);
+    expect(project).toEqual(before);
+  });
+
+  it('checks sequential text within the same batch while preserving legacy unguarded sets', () => {
+    const project = createProject('song'); const edit = { ...transaction(project.id, '', AGENT), operations: [{ kind: 'lyrics.set', lyrics: 'One', expectedLyrics: '' }, { kind: 'lyrics.set', lyrics: 'Two', expectedLyrics: 'One' }] as ProjectOperation[] };
+    const result = applyProjectTransaction(project, edit); expect(result.project.lyrics).toBe('Two');
+    expect(() => applyProjectTransaction(project, { ...edit, operations: [edit.operations[0], { kind: 'lyrics.set', lyrics: 'Wrong', expectedLyrics: '' }] })).toThrow(/Shared lyrics changed/); expect(project.lyrics).toBe('');
+    expect(applyProjectTransaction(result.project, transaction(project.id, 'Legacy replacement', REVIEWER)).project.lyrics).toBe('Legacy replacement');
+  });
+
+  it('bounds and validates optional expected text in schemas and direct reducer calls', () => {
+    const project = createProject('song'); const maximum = 'a'.repeat(200_000); project.lyrics = maximum;
+    const validate = (operation: unknown) => validateTransaction({ ...transaction(project.id, '', AGENT), operations: [operation] }).operations[0];
+    expect(validate({ kind: 'lyrics.set', lyrics: '', expectedLyrics: maximum })).toMatchObject({ expectedLyrics: maximum });
+    expect(applyProjectTransaction(project, { ...transaction(project.id, '', AGENT), operations: [{ kind: 'lyrics.set', lyrics: '', expectedLyrics: maximum }] }).project.lyrics).toBe('');
+    for (const expectedLyrics of ['b'.repeat(200_001), 42, null]) {
+      const operation = { kind: 'lyrics.set', lyrics: '', expectedLyrics };
+      expect(() => validate(operation)).toThrow(); expect(() => applyProjectTransaction(project, { ...transaction(project.id, '', AGENT), operations: [operation as ProjectOperation] })).toThrow(/Expected lyrics/); expect(project.lyrics).toBe(maximum);
+    }
+    expect(() => validate({ kind: 'lyrics.set', lyrics: '', expectedLyrics: '', surprise: true })).toThrow();
+  });
+
   it('keeps exact set, replace and clear lifecycles semantically invertible', () => {
     let project = createProject('song', 'Lyrics lifecycle');
     const draft = '  First line\nSecond line  ';

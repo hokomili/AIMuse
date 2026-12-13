@@ -15,8 +15,6 @@
       "createdAt",
       "acceptanceVerdict",
       "level",
-      "implementationTaskId",
-      "expectedIndependentTester",
       "protectedRunRoot",
       "protectedExecutionTemp",
       "sourceInputs",
@@ -42,7 +40,9 @@
       "stdout",
       "stderr"
     ],
-    "executionReceiptPackageExtension": ["packageSubject"],
+    "executionReceiptPackageExtension": [
+      "packageSubject"
+    ],
     "automationObservations": [
       "schemaVersion",
       "kind",
@@ -79,7 +79,6 @@
       "overall",
       "startedAt",
       "finishedAt",
-      "tester",
       "interfaces",
       "subject",
       "report",
@@ -94,11 +93,89 @@
       "verdict",
       "level",
       "certifierSha256",
-      "tester",
       "source",
       "package",
       "evidence",
       "limitations"
+    ],
+    "declaredInputsInternalRc": [
+      "schemaVersion",
+      "kind",
+      "createdAt",
+      "acceptanceVerdict",
+      "level",
+      "protectedRunRoot",
+      "protectedExecutionTemp",
+      "sourceInputs",
+      "paths",
+      "contract",
+      "controls",
+      "toolchain",
+      "executionEnvironment",
+      "scopeSelection"
+    ],
+    "automationObservationsInternalRc": [
+      "schemaVersion",
+      "kind",
+      "createdAt",
+      "acceptanceVerdict",
+      "releasePhase",
+      "level",
+      "protectedRunRoot",
+      "runLease",
+      "declaredInputs",
+      "packageSubject",
+      "executionReceipts",
+      "releaseArtifacts",
+      "packageContent"
+    ],
+    "automatedVerificationInternalRc": [
+      "schemaVersion",
+      "reportKind",
+      "verdict",
+      "levelCertification",
+      "eligibleForIndependentCertification",
+      "verifierSha256",
+      "witnessSha256",
+      "declaredInputsSha256",
+      "observationManifestSha256",
+      "source",
+      "package",
+      "execution",
+      "checks",
+      "limitations",
+      "scopeSelection",
+      "releaseArtifacts",
+      "packageContent"
+    ],
+    "independentCertificationInternalRc": [
+      "schemaVersion",
+      "kind",
+      "level",
+      "overall",
+      "startedAt",
+      "finishedAt",
+      "interfaces",
+      "subject",
+      "report",
+      "cases",
+      "findings",
+      "coverageExceptions",
+      "cleanup"
+    ],
+    "finalVerificationInternalRc": [
+      "schemaVersion",
+      "reportKind",
+      "verdict",
+      "level",
+      "certifierSha256",
+      "source",
+      "package",
+      "evidence",
+      "limitations",
+      "scopeSelection",
+      "releaseArtifacts",
+      "packageContent"
     ]
   },
   "declaredTooling": {
@@ -108,14 +185,21 @@
       "scripts/release-content-inventory.mjs",
       "scripts/npm-shims/npm",
       "scripts/npm-shims/npm.cmd",
+      "scripts/apple-signing/security",
+      "scripts/apple-signing/codesign",
+      "scripts/apple-signing/xcrun",
       "scripts/package-subject.mjs",
       "scripts/package-subject-verifier.mjs",
       "scripts/release-command-witness.mjs",
+      "scripts/release-follow-up.mjs",
       "scripts/release-evidence-verifier.mjs",
       "scripts/release-inputs.mjs",
       "scripts/release-level-certifier.mjs",
       "scripts/release-protected-root-verifier.mjs",
-      "scripts/verify-package.mjs"
+      "scripts/verify-package.mjs",
+      "scripts/release-scope.mjs",
+      "scripts/release-artifacts.mjs",
+      "scripts/release-artifact-verifier.mjs"
     ],
     "javascriptTools": {
       "typescript": "node_modules/typescript/bin/tsc",
@@ -129,7 +213,9 @@
       "installedDependencies": {
         "resolver": "workspace-relative",
         "path": "node_modules",
-        "allowedExternalTreeRoles": ["workspaceCorePackage"]
+        "allowedExternalTreeRoles": [
+          "workspaceCorePackage"
+        ]
       },
       "workspaceCorePackage": {
         "resolver": "workspace-relative",
@@ -147,24 +233,25 @@
         "toolRole": "cmake",
         "levels": 2,
         "allowedExternalTreeRoles": []
-      },
-      "rendererBrowserRuntime": {
-        "resolver": "browser-runtime",
-        "toolRole": "rendererBrowser",
-        "allowedExternalTreeRoles": []
       }
     },
     "darwinContentTrees": {
       "compilerResources": {
         "resolver": "tool-output",
         "toolRole": "cCompiler",
-        "arguments": ["--print-resource-dir"],
+        "arguments": [
+          "--print-resource-dir"
+        ],
         "allowedExternalTreeRoles": []
       },
       "macosSdk": {
         "resolver": "tool-output",
         "toolRole": "xcrun",
-        "arguments": ["--sdk", "macosx", "--show-sdk-path"],
+        "arguments": [
+          "--sdk",
+          "macosx",
+          "--show-sdk-path"
+        ],
         "allowedExternalTreeRoles": []
       }
     },
@@ -176,10 +263,11 @@
       "ctest",
       "cCompiler",
       "cppCompiler",
-      "scriptShell",
-      "rendererBrowser"
+      "scriptShell"
     ],
-    "optionalExternalToolRoles": ["ninja"],
+    "optionalExternalToolRoles": [
+      "ninja"
+    ],
     "darwinExternalToolRoles": [
       "codesign",
       "lipo",
@@ -194,52 +282,126 @@
       "miniaudio": {
         "revision": "9634bedb5b5a2ca38c1ee7108a9358a4e233f14d"
       }
+    },
+    "internalRcExternalToolRoles": {
+      "darwin": [
+        "zip"
+      ],
+      "win32": [
+        "powershell"
+      ]
     }
   },
   "stages": {
     "base": [
       {
         "id": "verify-source",
-        "command": { "type": "npm-script", "name": "verify" },
+        "command": {
+          "type": "npm-script",
+          "name": "verify:all"
+        },
         "packageSubjectRequired": false
       },
       {
         "id": "native-test",
-        "command": { "type": "npm-script", "name": "native:test" },
+        "command": {
+          "type": "npm-script",
+          "name": "native:test"
+        },
         "packageSubjectRequired": false
       },
       {
         "id": "package-preflight",
-        "command": { "type": "npm-script", "name": "prepackage" },
+        "command": {
+          "type": "npm-script",
+          "name": "package:preflight"
+        },
         "packageSubjectRequired": false
       },
       {
         "id": "package-artifact-once",
-        "command": { "type": "npm-script", "name": "package:artifact" },
+        "command": {
+          "type": "npm-script",
+          "name": "package:artifact"
+        },
         "packageSubjectRequired": false
       },
       {
         "id": "verify-package-after-freeze",
-        "command": { "type": "node-script", "path": "scripts/verify-package.mjs" },
+        "command": {
+          "type": "node-script",
+          "path": "scripts/verify-package.mjs"
+        },
         "packageSubjectRequired": true
       }
     ],
     "level2": [
       {
         "id": "packaged-e2e-from-subject",
-        "command": { "type": "npm-script", "name": "test:e2e:only" },
+        "command": {
+          "type": "npm-script",
+          "name": "test:e2e:only"
+        },
         "packageSubjectRequired": true
       },
       {
         "id": "verify-package-after-e2e",
-        "command": { "type": "node-script", "path": "scripts/verify-package.mjs" },
+        "command": {
+          "type": "node-script",
+          "path": "scripts/verify-package.mjs"
+        },
+        "packageSubjectRequired": true
+      }
+    ],
+    "internalRc": [
+      {
+        "id": "runtime-dependency-audit",
+        "command": {
+          "type": "npm-script",
+          "name": "audit:runtime"
+        },
+        "packageSubjectRequired": true
+      },
+      {
+        "id": "complete-dependency-audit",
+        "command": {
+          "type": "npm-script",
+          "name": "audit:complete"
+        },
+        "packageSubjectRequired": true
+      },
+      {
+        "id": "scoped-performance-automation",
+        "command": {
+          "type": "npm-script",
+          "name": "test:performance"
+        },
+        "packageSubjectRequired": true
+      },
+      {
+        "id": "release-artifacts-from-frozen-package",
+        "command": {
+          "type": "node-script",
+          "path": "scripts/release-artifacts.mjs"
+        },
+        "packageSubjectRequired": true
+      },
+      {
+        "id": "verify-package-after-release-artifacts",
+        "command": {
+          "type": "node-script",
+          "path": "scripts/verify-package.mjs"
+        },
         "packageSubjectRequired": true
       }
     ]
   },
   "certification": {
     "1": {
-      "disallowedFindingSeverities": ["BLOCKER", "P0"],
+      "disallowedFindingSeverities": [
+        "BLOCKER",
+        "P0"
+      ],
       "requiredCaseIds": [
         "automation-independent-verification",
         "engine-package-window-identity",
@@ -253,7 +415,11 @@
       ]
     },
     "2": {
-      "disallowedFindingSeverities": ["BLOCKER", "P0", "P1"],
+      "disallowedFindingSeverities": [
+        "BLOCKER",
+        "P0",
+        "P1"
+      ],
       "requiredCaseIds": [
         "automation-independent-verification",
         "engine-package-window-identity",
@@ -279,6 +445,79 @@
         "zero-unexplained-mandatory-skips",
         "zero-blocker-p0-or-p1-findings"
       ]
+    },
+    "3": {
+      "disallowedFindingSeverities": [
+        "BLOCKER",
+        "P0",
+        "P1"
+      ],
+      "requiredCaseIds": [
+        "automation-independent-verification",
+        "RC-A-01",
+        "RC-A-02",
+        "RC-A-03",
+        "RC-B-01",
+        "RC-B-02",
+        "RC-B-03",
+        "RC-C-01",
+        "RC-C-02",
+        "RC-C-03",
+        "RC-D-01",
+        "RC-D-02",
+        "RC-D-03",
+        "RC-E-01",
+        "RC-E-02",
+        "RC-E-03",
+        "RC-F-01",
+        "RC-F-02",
+        "credential-redaction-and-process-cleanup",
+        "post-stop-package-reverification"
+      ],
+      "windowsAdditionalCaseIds": [
+        "RC-F-03"
+      ],
+      "overallScope": "internal-agent-rc2 per declared platform; other mandatory platforms remain unearned"
     }
+  },
+  "internalRc": {
+    "id": "internal-agent-rc2",
+    "schemaVersion": 3,
+    "requiredPlatforms": [
+      "darwin-arm64",
+      "win32-x64"
+    ],
+    "artifactKinds": {
+      "darwin-arm64": [
+        "zip"
+      ],
+      "win32-x64": [
+        "setup-exe",
+        "nupkg",
+        "releases",
+        "zip"
+      ]
+    },
+    "verdict": "INTERNAL_RC_PLATFORM_PASS",
+    "globalRcPassFromSinglePlatform": false,
+    "fullV1AndPublicDistribution": false
+  },
+  "prerelease": {
+    "id": "public-prerelease-rc3",
+    "sourceScript": "verify:source",
+    "unitScript": "test:unit:all",
+    "windowsExecutionStub": {
+      "bytes": 292864,
+      "templateSha256": "D823E6D954F7E445FBBB5C04E40A39CF248A3621F9ECCBAFDF3F0F1E7ACB11DD",
+      "builderSha256": "9278FE28AC434FDE0BE3A10788DC13AD92A28940ED70A52F86D9D69435599349"
+    },
+    "version": "0.1.0-rc.3",
+    "additionalCaseIds": [
+      "RC3-studio-and-score",
+      "RC3-loop-and-variations",
+      "RC3-distribution-and-rollback"
+    ],
+    "verdict": "PRERELEASE_PLATFORM_PASS",
+    "globalRcPassFromSinglePlatform": false
   }
 }

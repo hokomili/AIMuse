@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { SoundBankLoader, SpessaLog, type BasicSoundBank } from 'spessasynth_core';
 import type { AIMuseProject, SoundFontInstrument, SoundFontPreset } from '@aimuse/core';
 import { BUNDLED_SOUNDFONT } from '../common/soundfont-library';
+import { readBoundedFileBytes } from './read-bounded-file-bytes';
 
 export const MAX_SOUNDFONT_BYTES = 256 * 1024 * 1024;
 // Library logging must not write unsolicited protocol output in a headless engine.
@@ -52,9 +52,7 @@ export async function loadSoundFont(project: AIMuseProject, settings: SoundFontI
     ? asset.storage === 'embedded' ? project.projectPath && resolve(project.projectPath, asset.relativePath ?? join('assets', asset.sha256)) : asset.externalPath
     : bundledSoundFontPath();
   if (!path) throw new Error('The selected SoundFont source is unavailable.');
-  const info = await stat(path);
-  if (!info.isFile() || info.size > MAX_SOUNDFONT_BYTES) throw new Error('SoundFont file size is outside AIMuse limits.');
-  const bytes = await readFile(path);
+  const bytes = await readBoundedFileBytes(path, MAX_SOUNDFONT_BYTES, asset?.byteLength ?? BUNDLED_SOUNDFONT.byteLength, 'SoundFont');
   const expected = asset?.sha256 ?? BUNDLED_SOUNDFONT.sha256;
   if (createHash('sha256').update(bytes).digest('hex') !== expected) throw new Error('SoundFont content changed. Reimport the bank before rendering.');
   return parseSoundFont(bytes);

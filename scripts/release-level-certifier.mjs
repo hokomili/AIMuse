@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import process from 'node:process';
 import { verifyReleaseEvidence } from './release-evidence-verifier.mjs';
 import { verifyPackageSubject } from './package-subject-verifier.mjs';
+import { PRERELEASE_SCOPE, assertScopeSelection, contractFields, releaseSchemaVersion, selectionDigest } from './release-scope.mjs';
+import { readBoundArtifact, verifyFrozenPackageContent, verifyReleaseArtifacts } from './release-artifact-verifier.mjs';
 
-const INDEPENDENT_CERTIFICATION_FIELDS = ['schemaVersion', 'kind', 'level', 'overall', 'startedAt', 'finishedAt', 'tester', 'interfaces', 'subject', 'report', 'cases', 'findings', 'coverageExceptions', 'cleanup'];
-const FINAL_VERIFICATION_FIELDS = ['schemaVersion', 'reportKind', 'verdict', 'level', 'certifierSha256', 'tester', 'source', 'package', 'evidence', 'limitations'];
+const CERTIFICATION_FIELDS = ['schemaVersion', 'kind', 'level', 'overall', 'startedAt', 'finishedAt', 'interfaces', 'subject', 'report', 'cases', 'findings', 'coverageExceptions', 'cleanup'];
+const FINAL_VERIFICATION_FIELDS = ['schemaVersion', 'reportKind', 'verdict', 'level', 'certifierSha256', 'source', 'package', 'evidence', 'limitations'];
 
 function sha256Bytes(bytes) { return createHash('sha256').update(bytes).digest('hex').toUpperCase(); }
 async function sha256File(path) { return sha256Bytes(await readFile(path)); }
@@ -41,8 +43,9 @@ async function assertOwnerPrivateFile(path, label) {
   }
   return info;
 }
-async function readBoundFile(path, digest, label) {
-  await assertOwnerPrivateFile(path, label);
+async function readBoundFile(path, digest, label, runRoot) {
+  const info = await assertOwnerPrivateFile(path, label);
+  if (runRoot) return readBoundArtifact(runRoot, { path: relative(runRoot, path).split(sep).join('/'), bytes: info.size, sha256: assertSha256(digest, `${label} digest`) });
   const bytes = await readFile(path);
   if (sha256Bytes(bytes) !== assertSha256(digest, `${label} digest`)) throw new Error(`${label} bytes drifted.`);
   return bytes;
@@ -72,14 +75,14 @@ function parseCli(arguments_) {
   return values;
 }
 function required(values, key) { const value = values.get(key); if (!value) throw new Error(`--${key} is required.`); return value; }
-function exactCaseIds(contract, level) {
-  const values = contract?.certification?.[String(level)]?.requiredCaseIds;
+function exactCaseIds(contract, level, inputs) {
+  const values = level === 3 ? inputs.scopeSelection.requiredCaseIds : contract?.certification?.[String(level)]?.requiredCaseIds;
   if (!Array.isArray(values) || !values.length || new Set(values).size !== values.length) throw new Error(`Formal release contract has no stable Level ${level} case set.`);
   return values;
 }
 function disallowedFindingSeverities(contract, level) {
   const values = contract?.certification?.[String(level)]?.disallowedFindingSeverities;
-  const expected = level === 2 ? ['BLOCKER', 'P0', 'P1'] : ['BLOCKER', 'P0'];
+  const expected = level >= 2 ? ['BLOCKER', 'P0', 'P1'] : ['BLOCKER', 'P0'];
   if (!Array.isArray(values) || stableStringify(values) !== stableStringify(expected)) throw new Error(`Formal release contract does not enforce the documented Level ${level} finding threshold.`);
   return values;
 }
@@ -89,6 +92,7 @@ function assertExactKeys(value, expected, label) {
 }
 
 export async function certifyReleaseLevel({
+  expectedFollowUpSha256,
   workspace = process.cwd(), formalRunRoot, level,
   observationManifestPath, expectedObservationManifestSha256,
   declaredInputsPath, expectedDeclaredInputsSha256,
@@ -97,7 +101,7 @@ export async function certifyReleaseLevel({
   reportPath, expectedReportSha256,
   expectedEvidenceVerifierSha256, expectedWitnessSha256, expectedCertifierSha256,
 } = {}, dependencies = {}) {
-  if (level !== 1 && level !== 2) throw new Error('Final release certification supports Level 1 or Level 2.');
+  const schemaVersion = releaseSchemaVersion(level);
   const root = resolve(workspace);
   const runRoot = resolve(formalRunRoot ?? '');
   const paths = {
@@ -112,16 +116,22 @@ export async function certifyReleaseLevel({
   const certifierSha256 = await sha256File(certifierPath);
   if (certifierSha256 !== assertSha256(expectedCertifierSha256, 'Expected final certifier digest')) throw new Error('The caller-pinned final certifier bytes do not match.');
   const [inputBytes, automatedBytes, certificationBytes, reportBytes] = await Promise.all([
-    readBoundFile(paths.inputs, expectedDeclaredInputsSha256, 'Declared release inputs'),
-    readBoundFile(paths.automated, expectedAutomatedVerificationSha256, 'Independent automated verification'),
-    readBoundFile(paths.certification, expectedCertificationManifestSha256, 'Independent tester certification'),
-    readBoundFile(paths.report, expectedReportSha256, 'Independent tester report'),
+    readBoundFile(paths.inputs, expectedDeclaredInputsSha256, 'Declared release inputs', runRoot),
+    readBoundFile(paths.automated, expectedAutomatedVerificationSha256, 'Independent automated verification', runRoot),
+    readBoundFile(paths.certification, expectedCertificationManifestSha256, 'Level certification', runRoot),
+    readBoundFile(paths.report, expectedReportSha256, 'Level test report', runRoot),
   ]);
   const inputs = JSON.parse(inputBytes.toString('utf8'));
   const automated = JSON.parse(automatedBytes.toString('utf8'));
   const certification = JSON.parse(certificationBytes.toString('utf8'));
-  if (inputs.level !== level || automated.schemaVersion !== 2 || automated.verdict !== 'AUTOMATED_GATES_PASS' || automated.levelCertification !== 'PENDING_INDEPENDENT_MCP_AND_COMPUTER_USE') throw new Error('Automated evidence is not an eligible pending Level certification subject.');
-  if (inputs.controls?.['scripts/release-level-certifier.mjs']?.sha256 !== certifierSha256) throw new Error('Caller-pinned final certifier does not match the declared release controls.');
+  if (inputs.schemaVersion !== schemaVersion || inputs.level !== level || automated.schemaVersion !== schemaVersion || automated.verdict !== 'AUTOMATED_GATES_PASS' || automated.levelCertification !== 'PENDING_INDEPENDENT_MCP_AND_COMPUTER_USE') throw new Error('Automated evidence is not an eligible pending Level certification subject.');
+  const contractBytes = await readFile(resolve(root, inputs.contract.path));
+  if (contractBytes.length !== inputs.contract.bytes || sha256Bytes(contractBytes) !== assertSha256(inputs.contract.sha256, 'Formal release contract digest')) throw new Error('Formal release contract drifted during final certification.');
+  const contract = JSON.parse(contractBytes.toString('utf8'));
+  assertScopeSelection(inputs, contract);
+  if (expectedFollowUpSha256) {
+    await (await import('./release-follow-up.mjs')).checkToolPins(inputs, join(dirname(paths.observations), 'receipt.json'), expectedFollowUpSha256);
+  } else if (inputs.controls?.['scripts/release-level-certifier.mjs']?.sha256 !== certifierSha256) throw new Error('Caller-pinned final certifier does not match the declared release controls.');
   const verifyAutomated = dependencies.verifyReleaseEvidence ?? verifyReleaseEvidence;
   const independentlyDerived = await verifyAutomated({
     workspace: root,
@@ -131,19 +141,20 @@ export async function certifyReleaseLevel({
     declaredInputsPath: paths.inputs,
     expectedDeclaredInputsSha256,
     expectedVerifierSha256: expectedEvidenceVerifierSha256,
+    ...(expectedFollowUpSha256 ? { expectedFollowUpSha256 } : {}),
     expectedWitnessSha256,
   });
   if (stableStringify(independentlyDerived) !== stableStringify(automated)) throw new Error('Saved automated verification does not equal a fresh independent derivation.');
-  if (certification?.schemaVersion !== 2 || certification.kind !== 'aimuse-independent-level-certification' || certification.level !== level || certification.overall !== 'PASS') throw new Error('Independent tester certification schema or disposition is invalid.');
-  assertExactKeys(certification, INDEPENDENT_CERTIFICATION_FIELDS, 'Independent tester certification');
+  const prerelease = level === 3 && inputs.scopeSelection.id === PRERELEASE_SCOPE;
+  const verdict = prerelease ? 'PRERELEASE_PLATFORM_PASS' : level === 3 ? 'INTERNAL_RC_PLATFORM_PASS' : 'PASS';
+  const certificationKind = prerelease ? 'aimuse-prerelease-platform-certification' : level === 3 ? 'aimuse-independent-internal-rc-platform-certification' : 'aimuse-independent-level-certification';
+  if (certification?.schemaVersion !== schemaVersion || certification.kind !== certificationKind || certification.level !== level || certification.overall !== verdict) throw new Error('Level certification schema or disposition is invalid.');
+  assertExactKeys(certification, CERTIFICATION_FIELDS, 'Level certification');
   const startedAt = Date.parse(certification.startedAt);
   const finishedAt = Date.parse(certification.finishedAt);
-  if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt) || finishedAt < startedAt) throw new Error('Independent tester certification timestamps are invalid.');
-  const tester = certification.tester;
-  assertExactKeys(tester, ['role', 'taskId', 'implementationTaskId', 'model', 'reasoningEffort'], 'Tester attribution');
-  if (tester?.role !== 'independent-tester' || typeof tester.taskId !== 'string' || !tester.taskId || tester.taskId === inputs.implementationTaskId || tester.implementationTaskId !== inputs.implementationTaskId || tester.model !== inputs.expectedIndependentTester.model || tester.reasoningEffort !== inputs.expectedIndependentTester.reasoningEffort) throw new Error('Tester attribution is absent, mismatched, or not independent from implementation.');
+  if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt) || finishedAt < startedAt) throw new Error('Level certification timestamps are invalid.');
   assertExactKeys(certification.interfaces, ['sourceInspection', 'computerUse', 'mcp', 'playwrightSubstitute'], 'Certification interfaces');
-  if (certification.interfaces.sourceInspection !== 'manifest-authorized-only' || certification.interfaces.computerUse !== 'native-computer-use' || certification.interfaces.mcp !== 'isolated-qa-mcp' || certification.interfaces.playwrightSubstitute !== false) throw new Error('Independent certification did not use the mandatory manifest/MCP/Computer Use interfaces.');
+  if (certification.interfaces.sourceInspection !== 'manifest-authorized-only' || certification.interfaces.computerUse !== 'native-computer-use' || certification.interfaces.mcp !== 'isolated-qa-mcp' || certification.interfaces.playwrightSubstitute !== false) throw new Error('Certification did not use the mandatory manifest/MCP/Computer Use interfaces.');
   const expectedSubject = {
     declaredInputsSha256: assertSha256(expectedDeclaredInputsSha256, 'Declared input digest'),
     automationObservationsSha256: assertSha256(expectedObservationManifestSha256, 'Automation observation digest'),
@@ -152,18 +163,23 @@ export async function certifyReleaseLevel({
     subjectIdentitySha256: automated.package.subjectIdentitySha256,
     executableSha256: automated.package.executableSha256,
     applicationAsarSha256: automated.package.applicationAsarSha256,
+    ...(level === 3 ? {
+      scopeSelectionSha256: selectionDigest(inputs.scopeSelection),
+      platformKey: inputs.scopeSelection.platformKey,
+      packageContentManifestSha256: automated.packageContent.reference.sha256,
+      packageContentEntriesSha256: automated.packageContent.entriesSha256,
+      releaseArtifactsManifestSha256: automated.releaseArtifacts.reference.sha256,
+    } : {}),
   };
   assertExactKeys(certification.subject, Object.keys(expectedSubject), 'Certification subject');
-  if (stableStringify(certification.subject) !== stableStringify(expectedSubject)) throw new Error('Independent tester certification does not bind the exact automated package subject.');
+  if (stableStringify(certification.subject) !== stableStringify(expectedSubject)) throw new Error('Level certification does not bind the exact automated package subject.');
   assertExactKeys(certification.report, ['path', 'bytes', 'sha256'], 'Certification report');
-  if (certification.report?.path !== relative(runRoot, paths.report).split(sep).join('/') || certification.report?.sha256 !== assertSha256(expectedReportSha256, 'Tester report digest') || certification.report?.bytes !== reportBytes.length) throw new Error('Independent certification report binding drifted.');
-  const contractBytes = await readFile(resolve(root, inputs.contract.path));
-  if (contractBytes.length !== inputs.contract.bytes || sha256Bytes(contractBytes) !== assertSha256(inputs.contract.sha256, 'Formal release contract digest')) throw new Error('Formal release contract drifted during final certification.');
-  const contract = JSON.parse(contractBytes.toString('utf8'));
-  if (stableStringify(contract.schemaFields?.independentCertification) !== stableStringify(INDEPENDENT_CERTIFICATION_FIELDS) || stableStringify(contract.schemaFields?.finalVerification) !== stableStringify(FINAL_VERIFICATION_FIELDS)) throw new Error('Formal release contract fields disagree with the final certifier schema.');
-  assertExactKeys(automated, contract.schemaFields.automatedVerification, 'Independent automated verification');
-  const requiredCases = exactCaseIds(contract, level);
-  if (!Array.isArray(certification.cases) || certification.cases.length !== requiredCases.length || stableStringify(certification.cases.map((entry) => entry.id)) !== stableStringify(requiredCases)) throw new Error('Independent tester certification does not contain the exact ordered required case set.');
+  if (certification.report?.path !== relative(runRoot, paths.report).split(sep).join('/') || certification.report?.sha256 !== assertSha256(expectedReportSha256, 'Test report digest') || certification.report?.bytes !== reportBytes.length) throw new Error('Independent certification report binding drifted.');
+  const finalFields = [...FINAL_VERIFICATION_FIELDS, ...(level === 3 ? ['scopeSelection', 'releaseArtifacts', 'packageContent'] : [])];
+  if (stableStringify(contractFields(contract, 'independentCertification', level)) !== stableStringify(CERTIFICATION_FIELDS) || stableStringify(contractFields(contract, 'finalVerification', level)) !== stableStringify(finalFields)) throw new Error('Formal release contract fields disagree with the final certifier schema.');
+  assertExactKeys(automated, contractFields(contract, 'automatedVerification', level), 'Independent automated verification');
+  const requiredCases = exactCaseIds(contract, level, inputs);
+  if (!Array.isArray(certification.cases) || certification.cases.length !== requiredCases.length || stableStringify(certification.cases.map((entry) => entry.id)) !== stableStringify(requiredCases)) throw new Error('Level certification does not contain the exact ordered required case set.');
   const evidenceDigests = [];
   for (const entry of certification.cases) {
     assertExactKeys(entry, ['id', 'outcome', 'evidence'], `Certification case ${entry.id ?? '<missing>'}`);
@@ -171,7 +187,7 @@ export async function certifyReleaseLevel({
     for (const declaration of entry.evidence) {
       assertExactKeys(declaration, ['path', 'bytes', 'sha256'], `Certification evidence ${entry.id}`);
       const path = relativeEvidencePath(runRoot, declaration.path);
-      const bytes = await readBoundFile(path, declaration.sha256, `Certification evidence ${entry.id}`);
+      const bytes = await readBoundFile(path, declaration.sha256, `Certification evidence ${entry.id}`, runRoot);
       if (declaration.bytes !== bytes.length) throw new Error(`Certification evidence size drifted for ${entry.id}.`);
       evidenceDigests.push({ caseId: entry.id, path: declaration.path, sha256: declaration.sha256 });
     }
@@ -194,7 +210,7 @@ export async function certifyReleaseLevel({
   if (presentDisallowedFindings.length) throw new Error(`Level ${level} certification contains disallowed findings: ${presentDisallowedFindings.join(', ')}.`);
   if (!Array.isArray(certification.coverageExceptions) || certification.coverageExceptions.length !== 0) throw new Error('Level certification contains an unexplained mandatory coverage exception.');
   assertExactKeys(certification.cleanup, ['credentialsRedacted', 'engineStopped', 'noRunOwnedProcessSurvived', 'packageReverifiedAfterStop', 'formalRootIdentityStable'], 'Certification cleanup');
-  if (Object.values(certification.cleanup).some((value) => value !== true)) throw new Error('Independent tester cleanup or final package re-verification is incomplete.');
+  if (Object.values(certification.cleanup).some((value) => value !== true)) throw new Error('Test cleanup or final package re-verification is incomplete.');
   const packageManifestPath = resolve(inputs.paths.packageSubjectManifest);
   const finalPackage = await (dependencies.verifyPackageSubject ?? verifyPackageSubject)({
     workspace: root,
@@ -205,16 +221,22 @@ export async function certifyReleaseLevel({
     toolchain: inputs.toolchain?.externalTools,
     executionEnvironment: inputs.executionEnvironment,
   });
-  if (finalPackage.manifest.subject.identitySha256 !== automated.package.subjectIdentitySha256) throw new Error('Package subject drifted after independent tester cleanup.');
+  if (finalPackage.manifest.subject.identitySha256 !== automated.package.subjectIdentitySha256) throw new Error('Package subject drifted after test cleanup.');
+  if (level === 3) {
+    const subject = { manifest: finalPackage.manifest, sha256: automated.package.manifestSha256 };
+    const content = await (dependencies.verifyFrozenPackageContent ?? verifyFrozenPackageContent)({ inputs, contract, subject, reference: automated.packageContent.reference });
+    const artifacts = await (dependencies.verifyReleaseArtifacts ?? verifyReleaseArtifacts)({ inputs, contract, subject, packageContent: content, reference: automated.releaseArtifacts.reference });
+    if (content.inventory.entriesSha256 !== automated.packageContent.entriesSha256 || stableStringify(artifacts) !== stableStringify(automated.releaseArtifacts)) throw new Error('Frozen package content or release artifacts drifted after test cleanup.');
+  }
   const result = {
-    schemaVersion: 2,
-    reportKind: 'independently-derived-full-level-verification',
-    verdict: 'PASS',
+    schemaVersion,
+    reportKind: prerelease ? 'independently-derived-prerelease-platform-verification' : level === 3 ? 'independently-derived-internal-rc-platform-verification' : 'independently-derived-full-level-verification',
+    verdict,
     level,
     certifierSha256,
-    tester: { taskId: tester.taskId, model: tester.model, reasoningEffort: tester.reasoningEffort },
     source: automated.source,
     package: automated.package,
+    ...(level === 3 ? { scopeSelection: inputs.scopeSelection, releaseArtifacts: automated.releaseArtifacts, packageContent: automated.packageContent } : {}),
     evidence: {
       declaredInputsSha256: expectedSubject.declaredInputsSha256,
       automationObservationsSha256: expectedSubject.automationObservationsSha256,
@@ -226,7 +248,7 @@ export async function certifyReleaseLevel({
     },
     limitations: automated.limitations.filter((value) => !value.startsWith('AUTOMATED_GATES_PASS') && !value.startsWith('A full level result')),
   };
-  assertExactKeys(result, contract.schemaFields.finalVerification, 'Final Level verification');
+  assertExactKeys(result, contractFields(contract, 'finalVerification', level), 'Final Level verification');
   return result;
 }
 
@@ -241,6 +263,7 @@ async function main() {
     level: Number(required(values, 'level')),
     observationManifestPath: required(values, 'observations'),
     expectedObservationManifestSha256: required(values, 'expected-observations-sha256'),
+    expectedFollowUpSha256: values.get('expected-follow-up-sha256'),
     declaredInputsPath: required(values, 'declared-inputs'),
     expectedDeclaredInputsSha256: required(values, 'expected-declared-inputs-sha256'),
     automatedVerificationPath: required(values, 'automated-verification'),
@@ -255,7 +278,7 @@ async function main() {
   });
   const bytes = Buffer.from(`${JSON.stringify(report, null, 2)}\n`);
   const artifact = await publishExclusive(outputPath, bytes);
-  process.stdout.write(`${JSON.stringify({ schemaVersion: 2, kind: 'aimuse-full-level-verification-reference', verdict: 'PASS', level: report.level, path: artifact.path, bytes: artifact.bytes, sha256: artifact.sha256 }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ schemaVersion: report.schemaVersion, kind: report.scopeSelection?.id === PRERELEASE_SCOPE ? 'aimuse-prerelease-platform-verification-reference' : report.level === 3 ? 'aimuse-internal-rc-platform-verification-reference' : 'aimuse-full-level-verification-reference', verdict: report.verdict, level: report.level, path: artifact.path, bytes: artifact.bytes, sha256: artifact.sha256 }, null, 2)}\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch((error) => {

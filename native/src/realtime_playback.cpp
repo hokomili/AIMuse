@@ -273,7 +273,29 @@ class RealtimePlayback::Impl {
   explicit Impl(const PlaybackMode mode) : requested_mode(mode) { initialize_device(48'000U); }
   ~Impl() { shutdown_device(); }
 
+  // MSVC supplies the C++20 specialization; some libc++ versions still need
+  // the shared_ptr atomic free functions. Keep publication ordering identical.
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+  std::atomic<std::shared_ptr<const PlaybackBuffer>> active;
+#else
   std::shared_ptr<const PlaybackBuffer> active;
+#endif
+
+  std::shared_ptr<const PlaybackBuffer> load_active() const {
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+    return active.load(std::memory_order_acquire);
+#else
+    return std::atomic_load_explicit(&active, std::memory_order_acquire);
+#endif
+  }
+
+  void store_active(std::shared_ptr<const PlaybackBuffer> preview) {
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+    active.store(std::move(preview), std::memory_order_release);
+#else
+    std::atomic_store_explicit(&active, std::move(preview), std::memory_order_release);
+#endif
+  }
   std::atomic<std::uint64_t> cursor{0U};
   std::atomic<std::uint64_t> loop_start{0U};
   std::atomic<std::uint64_t> loop_end{0U};
@@ -378,7 +400,7 @@ class RealtimePlayback::Impl {
     auto* self = static_cast<Impl*>(device_pointer->pUserData);
     auto* samples = static_cast<float*>(output);
     const auto started_at = std::chrono::steady_clock::now();
-    const auto buffer = std::atomic_load_explicit(&self->active, std::memory_order_acquire);
+    const auto buffer = self->load_active();
     self->callback_count.fetch_add(1U, std::memory_order_relaxed);
     self->callback_frames.fetch_add(frame_count, std::memory_order_relaxed);
     if (!buffer || !self->device_health.ready()) {
@@ -485,7 +507,7 @@ bool RealtimePlayback::load_preview(const std::filesystem::path& path, const boo
     }
   }
   impl_->playing.store(false, std::memory_order_release);
-  std::atomic_store_explicit(&impl_->active, std::move(preview), std::memory_order_release);
+  impl_->store_active(std::move(preview));
   impl_->cursor.store(preserve_transport ? std::min(previous_cursor, preview_frames) : 0U, std::memory_order_release);
   impl_->playing.store(preserve_transport && was_playing, std::memory_order_release);
   return true;
@@ -493,7 +515,7 @@ bool RealtimePlayback::load_preview(const std::filesystem::path& path, const boo
 
 void RealtimePlayback::clear_preview() {
   impl_->playing.store(false, std::memory_order_release);
-  std::atomic_store_explicit(&impl_->active, std::shared_ptr<const PlaybackBuffer>{}, std::memory_order_release);
+  impl_->store_active({});
   impl_->cursor.store(0U, std::memory_order_release);
 }
 
@@ -502,7 +524,7 @@ bool RealtimePlayback::play(std::string& error) {
     error = diagnostic();
     return false;
   }
-  const auto buffer = std::atomic_load_explicit(&impl_->active, std::memory_order_acquire);
+  const auto buffer = impl_->load_active();
   if (!buffer) {
     error = "No playback preview is loaded for the committed graph revision.";
     return false;
@@ -520,7 +542,7 @@ void RealtimePlayback::stop() {
 }
 
 void RealtimePlayback::seek(const std::uint64_t sample) {
-  const auto buffer = std::atomic_load_explicit(&impl_->active, std::memory_order_acquire);
+  const auto buffer = impl_->load_active();
   impl_->cursor.store(buffer ? std::min(sample, buffer->frames) : sample, std::memory_order_release);
 }
 

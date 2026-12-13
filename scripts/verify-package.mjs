@@ -6,13 +6,14 @@ import process from 'node:process';
 import { listPackage } from '@electron/asar';
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses';
 import { resolveSubjectPath, verifyPackageSubject } from './package-subject-verifier.mjs';
+import { packageOutput } from './package-output.mjs';
 
 if (process.platform !== 'win32' && process.platform !== 'darwin') {
   process.stderr.write(`AIMuse package verification is unsupported on ${process.platform}.\n`);
   process.exit(1);
 }
 
-const outDir = resolve(process.env.AIMUSE_FORGE_OUT_DIR || 'out');
+const outDir = packageOutput();
 const subjectBinding = process.env.AIMUSE_PACKAGE_SUBJECT_MANIFEST
   ? await verifyPackageSubject({
       manifestPath: process.env.AIMUSE_PACKAGE_SUBJECT_MANIFEST,
@@ -94,6 +95,29 @@ async function verifyMacPackage() {
   if (!signatureValid) throw new Error('The macOS application code signature is missing or invalid.');
   const requireSigned = process.env.AIMUSE_REQUIRE_MACOS_SIGNED === '1';
   if (requireSigned && (!signatureValid || signatureKind !== 'identity')) throw new Error('A Developer ID signature was required but the .app is not identity-signed and valid.');
+
+  if (requireSigned) {
+    const signer = process.env.AIMUSE_MACOS_SIGN_IDENTITY;
+    if (!signer?.startsWith('Developer ID Application: ')) throw new Error('A Developer ID Application identity is required.');
+    for (const file of [app, ...nativeNames.map(name => join(nativeDirectory, name))]) {
+      const entitlements = run('codesign', ['-d', '--entitlements', '-', file]);
+      if (entitlements.status !== 0 || entitlements.stdout.includes('com.apple.security.cs.disable-library-validation') ||
+          (file !== app && /com\.apple\.security\.cs\.allow-(?:jit|unsigned-executable-memory)/u.test(entitlements.stdout))) {
+        throw new Error('Unexpected or unreadable signed entitlements for ' + file);
+      }
+      const detail = run('codesign', ['-dvvv', file]);
+      const lines = (detail.stdout + detail.stderr).split(/\r?\n/u);
+      if (detail.status !== 0 || !lines.includes('Authority=' + signer) ||
+          !lines.some(line => line.startsWith('Timestamp=')) || !lines.some(line => /flags=.*\bruntime\b/u.test(line)) ||
+          run('codesign', ['--verify', '--strict', file]).status !== 0) {
+        throw new Error('The required Developer ID, timestamp or hardened runtime is missing from ' + file);
+      }
+    }
+    const assessment = run('/usr/sbin/spctl', ['--assess', '--type', 'execute', '--verbose=4', app]);
+    if (assessment.status !== 0 || !/source=Notarized Developer ID/u.test(assessment.stderr + assessment.stdout)) {
+      throw new Error('Gatekeeper did not accept this notarized Developer ID application.');
+    }
+  }
 
   const stapler = run('xcrun', ['stapler', 'validate', app]);
   const notarizationStapled = stapler.status === 0;

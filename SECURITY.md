@@ -1,6 +1,6 @@
 # Security policy
 
-AIMuse is pre-release software. Do not use this alpha as the sole copy of important recordings or grant it broad autonomous filesystem, recording, plug-in, MIDI, or audio-device authority.
+AIMuse is pre-release software. Do not use this `0.1.0-rc.2` pre-release as the sole copy of important recordings or grant it broad autonomous filesystem, recording, plug-in, MIDI, or audio-device authority.
 
 ## Security boundaries
 
@@ -13,9 +13,9 @@ AIMuse is pre-release software. Do not use this alpha as the sole copy of import
 - AIMuse contains no provider adapter, provider credential API/store, generation job/tool/UI, or paid-service request path. Legacy generation-provenance fields remain only so previously authored project files can be validated and reopened; live transactions and whole-project snapshot installs cannot mutate that map or its historical generation-source assets, and the data confers no executable provider capability.
 - Project extraction rejects absolute/traversal paths, excessive entry counts, excessive total size, and unsafe compression ratios.
 - Ordinary application data and the remembered MCP port remain non-secret. Package policy disables Electron cookie encryption because the installed application has no persistent secret requiring an operating-system secret store.
-- Local macOS QA packages are development artifacts. Only reviewed identity-signed, notarized, stapled bytes are eligible for distribution review; no such release claim is made by this alpha checkpoint.
+- Local macOS QA packages are development artifacts. Only reviewed identity-signed, notarized, stapled bytes are eligible for distribution review; no such release claim is made by this `0.1.0-rc.2` pre-release.
 - Root-local MCP connection, coordinator, profile, and retained QA evidence is never source. The initial Git snapshot must use the allowlist in `docs/INITIAL_COMMIT.md`, never a repository-root wildcard.
-- Third-party plug-ins are intended to run outside the canonical engine process. The current alpha does not yet provide production SDK-backed hosting; do not interpret its process shells as a completed sandbox.
+- Third-party plug-ins are intended to run outside the canonical engine process. The current pre-release does not yet provide production SDK-backed hosting; do not interpret its process shells as a completed sandbox.
 
 Use narrow read/write roots, an empty overwrite list, no microphone/MIDI permission unless required, and an explicit plug-in allowlist. Stop the engine when an autonomous session is complete.
 

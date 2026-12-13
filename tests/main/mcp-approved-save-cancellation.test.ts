@@ -144,6 +144,75 @@ describe('headless authenticated approved project-save cancellation', () => {
     })).resolves.toMatchObject({ status: 'committed' });
   }
 
+  // This helper follows the current trusted desktop IPC's service entry.
+  const cancelFromEditor = (jobId: string) => host.cancelJob(jobId);
+
+  // This helper follows the current trusted desktop Stop Agents entry.
+  const stopFromEditor = (projectId?: string) => host.stopAgents(projectId);
+
+  it('Stop Agents cancels a waiting approved save with zero effects and preserves actor/project selection', async () => {
+    const project = projects.getActiveProject()!;
+    const owner = await createClient('Stopped save owner'); const foreign = await createClient('Background save owner'); const unscoped = await createClient('Unscoped save owner');
+    const joined = await owner.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Stopped Save Owner', projectId: project.id });
+    const other = await foreign.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Background Save Owner', projectId: 'background-project' });
+    const global = await unscoped.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Unscoped Save Owner' });
+    await makeProjectDirty(owner, project.id); const before = projects.getProject(project.id)!; const save = vi.spyOn(projects, 'save');
+    const target = join(root, 'stop-waiting-save'); const queued = await owner.callTool<{ jobId: string }>('project_manage', { action: 'save', projectId: project.id, path: target });
+    const timestamp = new Date().toISOString();
+    const job = (id: string, ownerActorId: string, projectId: string, status: AsyncJob['status'] = 'running'): AsyncJob => ({ id, ownerActorId, projectId, kind: 'render', status, cancellable: status === 'running', progress: 0, message: id, createdAt: timestamp, updatedAt: timestamp });
+    const untouched = [job('stopped-owner-background-job', joined.actor.id, 'background-project'), job('background-owner-selected-job', other.actor.id, project.id), job('unscoped-owner-selected-job', global.actor.id, project.id), job('absent-owner-selected-job', 'absent-agent', project.id), job('human-selected-job', 'human-local', project.id), job('completed-selected-job', joined.actor.id, project.id, 'completed')];
+    for (const item of untouched) projects.upsertJob(item);
+    expect(stopFromEditor(project.id)).toBe(1);
+    expect(projects.getJob(queued.jobId)).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { destination: 'unchanged', project: 'unchanged', audit: 'unchanged' } } });
+    expect(projects.getJob(queued.jobId)).not.toHaveProperty('approval'); expect(projects.resolveJob(queued.jobId, 'allow-once')).toMatchObject({ status: 'cancelled' });
+    for (const item of untouched) expect(projects.getJob(item.id)).toEqual(item);
+    expect(projects.getMcpInfo().sessions.map(item => item.actor.id).sort()).toEqual([other.actor.id, global.actor.id].sort()); expect(stopFromEditor(project.id)).toBe(0);
+    expect(save).not.toHaveBeenCalled(); expect(projects.getProject(project.id)).toEqual(before); await expect(access(target + '.aimuse')).rejects.toThrow();
+    await expect(foreign.callTool('job_manage', { action: 'inspect', jobId: queued.jobId })).resolves.toEqual({ error: 'job_not_found' });
+    const next = await foreign.callTool<{ jobId: string; status: string }>('project_manage', { action: 'save', projectId: project.id, path: join(root, 'stop-next-save') }); expect(next.status).toBe('waiting-for-user'); cancelFromEditor(next.jobId); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it('Stop Agents reports running save uncertainty and retains the late original-actor audit', async () => {
+    const owner = await createClient('Stopped running save owner'); const project = projects.getActiveProject()!;
+    const joined = await owner.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Stopped Running Save Owner', projectId: project.id }); await makeProjectDirty(owner, project.id);
+    const original = projects.save.bind(projects); const started = deferred(); const release = deferred(); const save = vi.spyOn(projects, 'save').mockImplementation(async (...args) => { started.resolve(); await release.promise; return original(...args); });
+    const queued = await owner.callTool<{ jobId: string }>('project_manage', { action: 'save', projectId: project.id, path: join(root, 'stop-running-save') }); projects.resolveJob(queued.jobId, 'allow-once'); await started.promise;
+    try { expect(stopFromEditor(project.id)).toBe(1); expect(projects.getJob(queued.jobId)).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { destination: 'may-be-partial', project: 'save-may-have-completed', audit: 'may-have-been-recorded' } } }); expect(projects.getMcpInfo().sessions).toEqual([]); }
+    finally { release.resolve(); await waitForJob(queued.jobId, job => (job.result as { partial?: { destination?: string } })?.partial?.destination === 'retained'); }
+    const settled = projects.getJob(queued.jobId)!; expect(settled).toMatchObject({ status: 'cancelled', result: { partial: { destination: 'retained', project: 'saved', audit: 'recorded' }, output: { audit: { actor: { id: joined.actor.id, kind: 'agent' } } } } }); expect(stopFromEditor(project.id)).toBe(0); expect(projects.getJob(queued.jobId)).toEqual(settled); expect(save).toHaveBeenCalledTimes(1); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it.each(['desktop', 'service'] as const)('Stop Agents without a project clears all presence and cancels only nonterminal jobs of those actors (%s)', async (route) => {
+    const project = projects.getActiveProject()!; const owner = await createClient('Global stopped actor'); const unscoped = await createClient('Global unscoped actor');
+    const joined = await owner.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Global Stopped Actor', projectId: project.id }); const global = await unscoped.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Global Unscoped Actor' });
+    const timestamp = new Date().toISOString(); const job = (id: string, ownerActorId: string, projectId?: string, status: AsyncJob['status'] = 'running'): AsyncJob => ({ id, ownerActorId, projectId, kind: 'render', status, cancellable: status === 'running', progress: 0, message: id, createdAt: timestamp, updatedAt: timestamp });
+    const selected = [job('global-selected', joined.actor.id, project.id), job('global-background', joined.actor.id, 'background-project'), job('global-unscoped', global.actor.id)]; const untouched = [job('global-absent', 'absent-agent', project.id), job('global-human', 'human-local', project.id), job('global-terminal', joined.actor.id, project.id, 'failed')];
+    for (const item of [...selected, ...untouched]) projects.upsertJob(item);
+    const stop = route === 'desktop' ? stopFromEditor : projects.stopAgents.bind(projects);
+    expect(stop()).toBe(2); expect(projects.getMcpInfo().sessions).toEqual([]); for (const item of selected) expect(projects.getJob(item.id)).toMatchObject({ status: 'cancelled' }); for (const item of untouched) expect(projects.getJob(item.id)).toEqual(item); expect(stop()).toBe(0); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it('human Jobs Cancel reports a waiting approved save with zero effects and retains owner privacy', async () => {
+    const owner = await createClient('Human cancelled save owner'); const foreign = await createClient('Human cancelled save foreign');
+    await owner.callTool('session_manage', { action: 'join', name: 'Human Cancel Save Owner' }); await foreign.callTool('session_manage', { action: 'join', name: 'Human Cancel Save Foreign' });
+    const project = projects.getActiveProject()!; await makeProjectDirty(owner, project.id); const before = projects.getProject(project.id)!; const save = vi.spyOn(projects, 'save');
+    const target = join(root, 'human-cancel-waiting-save'); const queued = await owner.callTool<{ jobId: string }>('project_manage', { action: 'save', projectId: project.id, path: target });
+    const cancelled = cancelFromEditor(queued.jobId);
+    expect(cancelled).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { destination: 'unchanged', project: 'unchanged', audit: 'unchanged' } } });
+    expect(cancelled).not.toHaveProperty('approval'); expect(projects.resolveJob(queued.jobId, 'allow-once')).toMatchObject({ status: 'cancelled' }); expect(save).not.toHaveBeenCalled(); expect(projects.getProject(project.id)).toEqual(before);
+    await expect(foreign.callTool('job_manage', { action: 'inspect', jobId: queued.jobId })).resolves.toEqual({ error: 'job_not_found' }); await expect(access(target + '.aimuse')).rejects.toThrow();
+    const next = await foreign.callTool<{ jobId: string; status: string }>('project_manage', { action: 'save', projectId: project.id, path: join(root, 'human-cancel-next-save') }); expect(next.status).toBe('waiting-for-user'); cancelFromEditor(next.jobId); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it('human Jobs Cancel immediately reports running save uncertainty and preserves late attributed completion', async () => {
+    const owner = await createClient('Human running save owner'); const joined = await owner.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Human Running Save Owner' }); const project = projects.getActiveProject()!; await makeProjectDirty(owner, project.id);
+    const original = projects.save.bind(projects); const started = deferred(); const release = deferred(); const save = vi.spyOn(projects, 'save').mockImplementation(async (...args) => { started.resolve(); await release.promise; return original(...args); });
+    const queued = await owner.callTool<{ jobId: string }>('project_manage', { action: 'save', projectId: project.id, path: join(root, 'human-cancel-running-save') }); projects.resolveJob(queued.jobId, 'allow-once'); await started.promise;
+    try { expect(cancelFromEditor(queued.jobId)).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { destination: 'may-be-partial', project: 'save-may-have-completed', audit: 'may-have-been-recorded' } } }); }
+    finally { release.resolve(); await waitForJob(queued.jobId, job => (job.result as { partial?: { destination?: string } })?.partial?.destination === 'retained'); }
+    const settled = projects.getJob(queued.jobId)!; expect(settled).toMatchObject({ status: 'cancelled', result: { partial: { destination: 'retained', project: 'saved', audit: 'recorded' }, output: { audit: { actor: { id: joined.actor.id, kind: 'agent' } } } } }); expect(cancelFromEditor(queued.jobId)).toEqual(settled); expect(save).toHaveBeenCalledTimes(1); expect(audioStart).not.toHaveBeenCalled();
+  });
+
   it('cancels a waiting approved save before all effects, preserves privacy, and releases approval capacity', async () => {
     const unauthorized = await fetch(url, {
       method: 'POST', headers: { 'content-type': 'application/json' },

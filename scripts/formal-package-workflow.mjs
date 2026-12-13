@@ -1,3 +1,5 @@
+import { assertScopeSelection, PRERELEASE_SCOPE, contractFields, releaseSchemaVersion, releaseStages } from './release-scope.mjs';
+import { archiveApi, freezePackageContent } from './release-artifacts.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -37,14 +39,9 @@ function parseContract(bytes) {
   if (contract?.schemaVersion !== 2 || contract.kind !== 'aimuse-formal-release-contract' || contract.schemas?.automationObservations !== 2 || !Array.isArray(contract.schemaFields?.automationObservations)) throw new Error('Formal release contract schema is unsupported.');
   return contract;
 }
-function stagesFor(contract, level) {
-  if (level === 1) return [...contract.stages.base];
-  if (level === 2) return [...contract.stages.base, ...contract.stages.level2];
-  throw new Error('Formal package workflow level must be 1 or 2.');
-}
 
-export function formalWorkflowStages(level) {
-  return stagesFor(parseContract(readFileSync(contractUrl)), level).map((stage) => stage.id);
+export function formalWorkflowStages(level, scope) {
+  return releaseStages(parseContract(readFileSync(contractUrl)), level, scope).map((stage) => stage.id);
 }
 
 async function publishExclusive(path, bytes) {
@@ -86,7 +83,7 @@ async function declaredInputsFrom({ workspace, environment, read = readFile }) {
   const digest = sha256Bytes(bytes);
   if (digest !== assertSha256(digestValue, 'AIMUSE_RELEASE_INPUTS_SHA256')) throw new Error('Declared release input manifest bytes drifted before automation.');
   const manifest = JSON.parse(bytes.toString('utf8'));
-  if (manifest?.schemaVersion !== 2 || manifest.kind !== 'aimuse-declared-release-inputs' || manifest.acceptanceVerdict !== null) throw new Error('Declared release input manifest schema is unsupported.');
+  if (manifest?.schemaVersion !== releaseSchemaVersion(manifest.level) || manifest.kind !== 'aimuse-declared-release-inputs' || manifest.acceptanceVerdict !== null) throw new Error('Declared release input manifest schema is unsupported.');
   if (resolve(manifest.paths?.workspace ?? '') !== resolve(workspace)) throw new Error('Declared release input workspace does not match automation.');
   return { path, bytes, digest, manifest };
 }
@@ -102,6 +99,7 @@ async function readWitnessReceipt({ runRoot, stage, stageIndex, declaredInputs, 
 
 export async function runFormalPackageWorkflow({
   level,
+  windowsPrerelease = false,
   workspace = process.cwd(),
   environment = process.env,
   captureInputs = captureSourceInputs,
@@ -113,15 +111,24 @@ export async function runFormalPackageWorkflow({
   loadDeclaredInputs = declaredInputsFrom,
   loadWitnessReceipt = readWitnessReceipt,
   assertFreshWorkspaceBuild = assertMissing,
+  freezeContent = freezePackageContent,
+  loadEvidenceReference = async (path, runRoot) => { const bytes = await readFile(path); return { path: posixRelative(runRoot, path), bytes: bytes.length, sha256: sha256Bytes(bytes) }; },
 } = {}) {
   const root = resolve(workspace);
   const declared = await loadDeclaredInputs({ workspace: root, environment });
   if (declared.manifest.level !== level) throw new Error(`Declared release inputs are for Level ${declared.manifest.level}, not Level ${level}.`);
+  if (windowsPrerelease && (process.platform !== 'win32' || level !== 3 ||
+      declared.manifest.scopeSelection?.id !== PRERELEASE_SCOPE || declared.manifest.scopeSelection.platform !== 'win32')) {
+    throw new Error('release:windows requires the declared public Windows prerelease on Windows.');
+  }
   const contractPath = resolve(root, declared.manifest.contract?.path ?? '');
   const contractBytes = await readFile(contractPath);
   if (contractBytes.length !== declared.manifest.contract?.bytes || sha256Bytes(contractBytes) !== assertSha256(declared.manifest.contract?.sha256, 'Declared release contract digest')) throw new Error('Formal release contract drifted after input declaration.');
   const contract = parseContract(contractBytes);
-  const stages = stagesFor(contract, level);
+  assertScopeSelection(declared.manifest, contract);
+  const stages = releaseStages(contract, level, declared.manifest.scopeSelection?.id);
+  // Detect an incompatible Forge installation before paying for source checks.
+  if (level === 3) await archiveApi();
   const runRoot = resolve(declared.manifest.paths.formalRunRoot);
   const forgeOut = resolve(declared.manifest.paths.forgeOutDirectory);
   const packageManifestPath = resolve(declared.manifest.paths.packageSubjectManifest);
@@ -143,6 +150,7 @@ export async function runFormalPackageWorkflow({
     assertMissing(join(runRoot, 'automation-observations.json'), 'Automation observations'),
     assertMissing(join(runRoot, 'execution'), 'Witnessed execution directory'),
     assertFreshWorkspaceBuild(workspaceViteOutputDirectory, 'Workspace Vite output'),
+    ...(level === 3 ? [assertMissing(declared.manifest.paths.packageContentManifest, 'Frozen package content'), assertMissing(declared.manifest.paths.releaseArtifactsManifest, 'Release artifact manifest')] : []),
   ]);
   const initialRoot = await inspectRunRoot({ workspace: root, formalRunRoot: runRoot });
   if (JSON.stringify(initialRoot.identity) !== JSON.stringify(declared.manifest.protectedRunRoot?.identity)) throw new Error('Protected formal run-root identity drifted after input declaration.');
@@ -170,6 +178,7 @@ export async function runFormalPackageWorkflow({
   assertSourceInputsStable(declared.manifest.sourceInputs, observedInputs);
   const receipts = [];
   let packageSubject;
+  let packageContent;
   for (let index = 0; index < stages.length; index += 1) {
     const stage = stages[index];
     await assertBoundariesStable();
@@ -189,7 +198,9 @@ export async function runFormalPackageWorkflow({
         sha256: created.manifestSha256,
         identitySha256: created.manifest.subject.identitySha256,
         subject: created.manifest.subject,
+        ...(level === 3 ? { manifest: created.manifest } : {}),
       };
+      if (level === 3) packageContent = await freezeContent({ inputs: declared.manifest, contract, subject: packageSubject });
     }
     await executeWitness({
       workspace: root,
@@ -203,8 +214,9 @@ export async function runFormalPackageWorkflow({
   if (!packageSubject) throw new Error('Formal workflow did not freeze a package subject.');
   assertSourceInputsStable(declared.manifest.sourceInputs, await captureInputs(root, sourceCaptureOptions));
   await assertBoundariesStable();
+  const releaseArtifacts = level === 3 ? await loadEvidenceReference(declared.manifest.paths.releaseArtifactsManifest, runRoot) : undefined;
   const observations = {
-    schemaVersion: 2,
+    schemaVersion: releaseSchemaVersion(level),
     kind: 'aimuse-formal-release-automation-observations',
     createdAt: new Date().toISOString(),
     acceptanceVerdict: null,
@@ -224,8 +236,9 @@ export async function runFormalPackageWorkflow({
       identitySha256: packageSubject.identitySha256,
     },
     executionReceipts: receipts,
+    ...(level === 3 ? { packageContent, releaseArtifacts } : {}),
   };
-  assertContractFields(observations, contract.schemaFields.automationObservations, 'Automation observation');
+  assertContractFields(observations, contractFields(contract, 'automationObservations', level), 'Automation observation');
   const artifact = await publishArtifact(join(runRoot, 'automation-observations.json'), Buffer.from(`${JSON.stringify(observations, null, 2)}\n`));
   await assertBoundariesStable();
   return {
@@ -245,13 +258,13 @@ export async function runFormalPackageWorkflow({
 function parseLevel(arguments_) {
   const value = arguments_.find((argument) => argument.startsWith('--level='))?.slice('--level='.length);
   const level = Number(value);
-  if (level !== 1 && level !== 2) throw new Error('Usage: node scripts/formal-package-workflow.mjs --level=1|2');
+  releaseSchemaVersion(level);
   return level;
 }
 async function main() {
-  const result = await runFormalPackageWorkflow({ level: parseLevel(process.argv.slice(2)) });
+  const result = await runFormalPackageWorkflow({ level: parseLevel(process.argv.slice(2)), windowsPrerelease: process.argv.includes('--windows-prerelease') });
   process.stdout.write(`${JSON.stringify({
-    schemaVersion: 2,
+    schemaVersion: releaseSchemaVersion(result.level),
     kind: 'aimuse-formal-release-automation-reference',
     acceptanceVerdict: null,
     releasePhase: 'AUTOMATION_COMPLETE_AWAITING_INDEPENDENT_VERIFICATION',

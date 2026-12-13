@@ -31,7 +31,7 @@ describe('SoundFont rendering', () => {
     const bank = parseSoundFont(await readFile(bundledSoundFontPath()));
     expect(soundFontPresets(bank)).toEqual([...BUNDLED_SOUNDFONT.presets].sort((a, b) => a.bank - b.bank || a.program - b.program));
     expect(bank.presets).toHaveLength(287);
-    expect(bundledSoundFontPath('/tmp/AIMuse.app/Contents/Resources/app.asar/.vite/build')).toBe('/tmp/AIMuse.app/Contents/Resources/soundfonts/GeneralUser-GS.sf2');
+    expect(bundledSoundFontPath('/tmp/AIMuse.app/Contents/Resources/app.asar/.vite/build')).toBe(resolve('/tmp/AIMuse.app/Contents/Resources/soundfonts/GeneralUser-GS.sf2'));
     expect(bundledSoundFontPath(resolve('.vite/build'))).toBe(resolve('build/soundfonts/GeneralUser-GS.sf2'));
   });
   it('renders distinct repeatable piano, strings, bass and percussion with finite stereo PCM', async () => {
@@ -81,8 +81,11 @@ describe('SoundFont rendering', () => {
     validateProjectIntegrity(project); expect((await render(project)).data).toEqual(original.data);
     const operation: ProjectOperation = { kind: 'asset.delete', assetId: asset.id };
     expect(() => applyProjectTransaction(project, { id: 'tx', clientOperationId: 'delete-bank', projectId: project.id, actor: { id: 'human-local', kind: 'human', name: 'You', color: '#fff' }, label: 'Delete bank', createdAt: new Date().toISOString(), operations: [operation], checkpointPolicy: 'none' })).toThrow('still referenced');
+    const destination = join(root, 'retained.wav'); const retained = Buffer.from('existing render destination'); await writeFile(destination, retained);
     await writeFile(path, Buffer.from('changed'));
-    await expect(render(project)).rejects.toThrow('SoundFont content changed');
+    await expect(renderProjectToWav({ project, destination, endTick: 1920 })).rejects.toThrow('recorded asset identity'); expect(await readFile(destination)).toEqual(retained);
+    const changed = await readFile(bundledSoundFontPath()); changed[changed.length - 1] ^= 1; await writeFile(path, changed);
+    await expect(renderProjectToWav({ project, destination, endTick: 1920 })).rejects.toThrow('SoundFont content changed'); expect(await readFile(destination)).toEqual(retained);
   });
   it('rejects truncated or non-SF2 input before synthesis', async () => {
     expect(() => parseSoundFont(Buffer.from('not an SF2'))).toThrow('complete SF2');

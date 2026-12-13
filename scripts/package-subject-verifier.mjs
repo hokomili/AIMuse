@@ -163,19 +163,16 @@ function plistHasKey(path, key, tools, environment) {
 }
 function signatureField(text, key) { return text.split(/\r?\n/u).find((line) => line.startsWith(`${key}=`))?.slice(key.length + 1); }
 
-async function inspectPackage({ workspace, platform, architecture, locations, tools, environment }) {
-  const wire = await getCurrentFuseWire(locations.files.applicationExecutable);
-  const fuses = Object.fromEntries([...EXPECTED_FUSES].map(([option, expected]) => {
-    if (wire[option] !== expected) throw new Error(`Electron fuse ${FuseV1Options[option]} does not match the hardened package contract.`);
-    return [FuseV1Options[option], expected === FuseState.ENABLE ? 'enabled' : 'disabled'];
-  }));
-  const archiveFiles = listPackage(locations.files.applicationAsar, { isPack: false }).map((entry) => entry.replaceAll('\\', '/'));
+export function inspectRuntimeArchive(archive) {
+  // Compare portable entry names, but @electron/asar walks native path segments.
+  const readScript = entry => extractFile(archive, entry.replaceAll('/', sep)).toString('utf8');
+  const archiveFiles = listPackage(archive, { isPack: false }).map((entry) => entry.replaceAll('\\', '/'));
   for (const required of ['/.vite/build/main.js', '/.vite/build/playback-render-worker.js', '/.vite/build/preload.js']) {
     if (!archiveFiles.includes(required)) throw new Error(`Packaged runtime is missing ${required}.`);
   }
   const mainChunks = archiveFiles.filter((path) => /^\/\.vite\/build\/main-[^/]+\.js$/u.test(path));
   if (mainChunks.length !== 1) throw new Error('Packaged runtime does not contain exactly one first-party main-process chunk.');
-  const mainSource = extractFile(locations.files.applicationAsar, mainChunks[0].slice(1)).toString('utf8');
+  const mainSource = readScript(mainChunks[0].slice(1));
   const toolNames = [...new Set([...mainSource.matchAll(/registerTool\(["']([^"']+)["']/gu)].map((match) => match[1]))].sort();
   if (stableStringify(toolNames) !== stableStringify(EXPECTED_MCP_TOOLS)) throw new Error('Packaged runtime does not expose the exact twelve-tool provider-free MCP contract.');
   const prohibitedSymbols = [
@@ -185,8 +182,17 @@ async function inspectPackage({ workspace, platform, architecture, locations, to
   for (const symbol of prohibitedSymbols) if (mainSource.includes(symbol)) throw new Error(`Packaged runtime contains prohibited product surface ${symbol}.`);
   const prohibitedArchiveNames = ['generation-manager', 'agent-client-config', 'credentials', 'protected-storage'];
   for (const name of prohibitedArchiveNames) if (archiveFiles.some((path) => path.toLocaleLowerCase('en-US').includes(name))) throw new Error(`Packaged archive contains prohibited runtime path ${name}.`);
-  const preloadSource = extractFile(locations.files.applicationAsar, '.vite/build/preload.js').toString('utf8');
+  const preloadSource = readScript('.vite/build/preload.js');
   if (preloadSource.includes('mcp:connection')) throw new Error('Packaged preload exposes prohibited MCP authority IPC.');
+}
+
+async function inspectPackage({ workspace, platform, architecture, locations, tools, environment }) {
+  const wire = await getCurrentFuseWire(locations.files.applicationExecutable);
+  const fuses = Object.fromEntries([...EXPECTED_FUSES].map(([option, expected]) => {
+    if (wire[option] !== expected) throw new Error(`Electron fuse ${FuseV1Options[option]} does not match the hardened package contract.`);
+    return [FuseV1Options[option], expected === FuseState.ENABLE ? 'enabled' : 'disabled'];
+  }));
+  inspectRuntimeArchive(locations.files.applicationAsar);
   const sizes = await Promise.all(FILE_ROLES.map(async (role) => [role, (await stat(locations.files[role])).size]));
   const sizeMap = Object.fromEntries(sizes);
   const minimumExecutableBytes = platform === 'darwin' ? 20_000 : 1_000_000;

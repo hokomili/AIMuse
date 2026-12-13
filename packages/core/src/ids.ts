@@ -1,7 +1,6 @@
-import { randomUUID } from 'node:crypto';
-
 export function createId(prefix: string): string {
-  return `${prefix}_${randomUUID()}`;
+  if (typeof globalThis.crypto?.randomUUID !== 'function') throw new Error('Cryptographic UUID generation is unavailable in this runtime.');
+  return `${prefix}_${globalThis.crypto.randomUUID()}`;
 }
 
 export function nowIso(): string {

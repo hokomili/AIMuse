@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, readlink, realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep, win32 } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 function sha256Bytes(bytes) { return createHash('sha256').update(bytes).digest('hex').toUpperCase(); }
@@ -89,9 +89,32 @@ function contentTreeSpecifications(contract, platform) {
   return specifications;
 }
 
+// Windows Kits/10/bin/<version>/x64/rc.exe selects the same version of
+// the tools, headers and libraries. Resolve all three from one location.
+export function windowsSdkRoots(compiler) {
+  const arch = win32.dirname(compiler);
+  const tools = win32.dirname(arch);
+  const version = win32.basename(tools);
+  const bin = win32.dirname(tools);
+  if (!win32.isAbsolute(compiler) || win32.basename(compiler).toLowerCase() !== 'rc.exe' ||
+      win32.basename(arch).toLowerCase() !== 'x64' || !/^\d+\.\d+\.\d+\.\d+$/u.test(version) ||
+      win32.basename(bin).toLowerCase() !== 'bin') throw new Error('Invalid versioned Windows SDK layout.');
+  const root = win32.dirname(bin);
+  return { sdkTools: tools, sdkInclude: win32.join(root, 'Include', version), sdkLib: win32.join(root, 'Lib', version) };
+}
+
 export async function resolveReleaseContentTrees({ workspace, tools, contract, environment, platform = process.platform } = {}) {
   const root = resolve(workspace ?? '');
   const specifications = contentTreeSpecifications(contract, platform);
+  const sdk = platform === 'win32' && tools.msbuild && tools.resourceCompiler
+    ? windowsSdkRoots(tools.resourceCompiler.canonicalPath) : undefined;
+  if (sdk) {
+    // Hostx64/x64/cl.exe and Current/Bin/MSBuild.exe bind their own toolset trees.
+    for (const [role, toolRole, levels] of [['msvcToolset', 'cCompiler', 4], ['msbuildRuntime', 'msbuild', 3]]) {
+      specifications[role] = { resolver: 'ancestor-of-tool', toolRole, levels, allowedExternalTreeRoles: [] };
+    }
+    for (const role of Object.keys(sdk)) specifications[role] = { resolver: 'windows-sdk', allowedExternalTreeRoles: [] };
+  }
   const resolvedRoots = {};
   for (const [role, specification] of Object.entries(specifications)) {
     if (!/^[A-Za-z][A-Za-z\d]*$/u.test(role) || !specification || typeof specification !== 'object' || Array.isArray(specification)) throw new Error(`Invalid release content-tree declaration: ${role}`);
@@ -112,6 +135,10 @@ export async function resolveReleaseContentTrees({ workspace, tools, contract, e
       const tool = tools?.[specification.toolRole];
       if (!tool?.canonicalPath) throw new Error(`Content tree ${role} names an undeclared tool role.`);
       selected = ancestor(tool.canonicalPath, specification.levels, `Content tree ${role}`);
+    } else if (specification.resolver === 'windows-sdk') {
+      assertExactKeys(specification, commonKeys, 'SDK content tree');
+      if (!sdk || !Object.hasOwn(sdk, role)) throw new Error('Undeclared Windows SDK content tree.');
+      selected = sdk[role];
     } else if (specification.resolver === 'darwin-app-containing-tool') {
       assertExactKeys(specification, [...commonKeys, 'toolRole'], `Content tree ${role}`);
       if (platform !== 'darwin') throw new Error(`Darwin content tree ${role} was selected on ${platform}.`);

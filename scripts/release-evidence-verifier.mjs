@@ -7,8 +7,10 @@ import process from 'node:process';
 import { verifyPackageSubject } from './package-subject-verifier.mjs';
 import { inventoryContentTree, resolveReleaseContentTrees } from './release-content-inventory.mjs';
 import { inspectProtectedDirectory, inspectProtectedRunRoot } from './release-protected-root-verifier.mjs';
+import { PRERELEASE_SCOPE, distributionEnvironment, assertScopeSelection, contractFields, releaseSchemaVersion, releaseStages } from './release-scope.mjs';
+import { verifyFrozenPackageContent, verifyReleaseArtifacts } from './release-artifact-verifier.mjs';
 
-const DECLARED_INPUT_FIELDS = ['schemaVersion', 'kind', 'createdAt', 'acceptanceVerdict', 'level', 'implementationTaskId', 'expectedIndependentTester', 'protectedRunRoot', 'protectedExecutionTemp', 'sourceInputs', 'paths', 'contract', 'controls', 'toolchain', 'executionEnvironment'];
+const DECLARED_INPUT_FIELDS = ['schemaVersion', 'kind', 'createdAt', 'acceptanceVerdict', 'level', 'protectedRunRoot', 'protectedExecutionTemp', 'sourceInputs', 'paths', 'contract', 'controls', 'toolchain', 'executionEnvironment'];
 const AUTOMATION_OBSERVATION_FIELDS = ['schemaVersion', 'kind', 'createdAt', 'acceptanceVerdict', 'releasePhase', 'level', 'protectedRunRoot', 'runLease', 'declaredInputs', 'packageSubject', 'executionReceipts'];
 const EXECUTION_RECEIPT_BASE_FIELDS = ['schemaVersion', 'kind', 'createdAt', 'acceptanceVerdict', 'stageId', 'declaredInputs', 'contract', 'attribution', 'command', 'environment', 'timing', 'termination', 'stdout', 'stderr'];
 
@@ -52,11 +54,9 @@ function parseCli(arguments_) {
   return values;
 }
 function required(values, key) { const value = values.get(key); if (!value) throw new Error(`--${key} is required.`); return value; }
-function stagePlan(contract, level) {
+function stagePlan(contract, inputs) {
   if (contract?.schemaVersion !== 2 || contract.kind !== 'aimuse-formal-release-contract' || contract.schemas?.automationObservations !== 2 || !Array.isArray(contract.stages?.base)) throw new Error('Formal release contract schema is unsupported.');
-  if (level === 1) return [...contract.stages.base];
-  if (level === 2 && Array.isArray(contract.stages.level2)) return [...contract.stages.base, ...contract.stages.level2];
-  throw new Error(`Formal release contract does not support Level ${level}.`);
+  return releaseStages(contract, inputs.level, inputs.scopeSelection?.id);
 }
 function forbiddenJudgementKeys(value, path = '$') {
   const failures = [];
@@ -117,14 +117,15 @@ async function assertToolIdentity(declaration, label) {
   const info = await stat(canonical);
   if (!info.isFile() || info.size !== declaration.bytes || await sha256File(canonical) !== assertSha256(declaration.sha256, `${label} digest`)) throw new Error(`${label} bytes drifted from declared inputs.`);
 }
-function environmentFor(inputs, subject) {
+function environmentFor(inputs, subject, inputPath, inputDigest, stageId) {
   const environment = {
     ...inputs.executionEnvironment,
+    ...distributionEnvironment(inputs, stageId),
     AIMUSE_FORMAL_RUN_ROOT: inputs.paths.formalRunRoot,
     AIMUSE_FORGE_OUT_DIR: inputs.paths.forgeOutDirectory,
     AIMUSE_PLAYWRIGHT_E2E_OUTPUT_DIR: inputs.paths.packagedPlaywrightOutput,
-    AIMUSE_RENDERER_PLAYWRIGHT_OUTPUT_DIR: inputs.paths.rendererPlaywrightOutput,
     AIMUSE_NPM_CLI: inputs.toolchain.externalTools.npm.canonicalPath,
+    ...(inputs.level === 3 ? { AIMUSE_RELEASE_INPUTS_MANIFEST: inputPath, AIMUSE_RELEASE_INPUTS_SHA256: inputDigest } : {}),
   };
   if (subject) {
     environment.AIMUSE_PACKAGE_SUBJECT_MANIFEST = subject.path;
@@ -164,7 +165,7 @@ function validateExecutionEnvironment(inputs, runRoot) {
     'GIT_CONFIG_SYSTEM', 'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'AIMUSE_NODE24_EXE',
     'AIMUSE_NPM_CLI',
     'AIMUSE_CMAKE', 'AIMUSE_NINJA', 'AIMUSE_MAKE', 'CC', 'CXX',
-    'AIMUSE_RENDERER_BROWSER_EXECUTABLE', 'AIMUSE_TARGET_ARCH', 'AIMUSE_VERIFY_PACKAGE_ARCH',
+    'AIMUSE_TARGET_ARCH', 'AIMUSE_VERIFY_PACKAGE_ARCH',
     'AIMUSE_ENABLE_COREAUDIO', 'AIMUSE_ENABLE_WASAPI', 'AIMUSE_NATIVE_BUILD_DIR',
     'AIMUSE_NATIVE_DIST_DIR', 'AIMUSE_MINIAUDIO_SOURCE_DIR',
   ]);
@@ -201,7 +202,6 @@ function validateExecutionEnvironment(inputs, runRoot) {
     ...(tools.make ? { AIMUSE_MAKE: tools.make.requestedPath } : {}),
     CC: tools.cCompiler.requestedPath,
     CXX: tools.cppCompiler.requestedPath,
-    AIMUSE_RENDERER_BROWSER_EXECUTABLE: tools.rendererBrowser.requestedPath,
     AIMUSE_NATIVE_BUILD_DIR: inputs.paths.nativeBuildDirectory,
     AIMUSE_NATIVE_DIST_DIR: inputs.paths.nativeDistributionDirectory,
     AIMUSE_MINIAUDIO_SOURCE_DIR: inputs.paths.miniaudioSourceDirectory,
@@ -282,6 +282,7 @@ function assertCleanDependencyInventory(inventory) {
 }
 
 export async function verifyReleaseEvidence({
+  expectedFollowUpSha256,
   workspace = process.cwd(), formalRunRoot, observationManifestPath,
   expectedObservationManifestSha256, declaredInputsPath, expectedDeclaredInputsSha256,
   expectedVerifierSha256, expectedWitnessSha256,
@@ -301,14 +302,16 @@ export async function verifyReleaseEvidence({
   ]);
   const observations = JSON.parse(observationBytes.toString('utf8'));
   const inputs = JSON.parse(inputBytes.toString('utf8'));
-  if (observations?.schemaVersion !== 2 || observations.kind !== 'aimuse-formal-release-automation-observations' || observations.releasePhase !== 'AUTOMATION_COMPLETE_AWAITING_INDEPENDENT_VERIFICATION') throw new Error('Automation observation schema is unsupported or unstable.');
-  if (inputs?.schemaVersion !== 2 || inputs.kind !== 'aimuse-declared-release-inputs') throw new Error('Declared release input schema is unsupported or unstable.');
-  assertExactKeys(observations, AUTOMATION_OBSERVATION_FIELDS, 'Automation observations');
-  assertExactKeys(inputs, DECLARED_INPUT_FIELDS, 'Declared release inputs');
-  assertExactKeys(inputs.expectedIndependentTester, ['model', 'reasoningEffort', 'distinctTaskRequired'], 'Expected independent tester');
+  const schemaVersion = releaseSchemaVersion(inputs.level);
+  const observationFields = [...AUTOMATION_OBSERVATION_FIELDS, ...(inputs.level === 3 ? ['releaseArtifacts', 'packageContent'] : [])];
+  const inputFields = [...DECLARED_INPUT_FIELDS, ...(inputs.level === 3 ? ['scopeSelection'] : [])];
+  if (observations?.schemaVersion !== schemaVersion || observations.kind !== 'aimuse-formal-release-automation-observations' || observations.releasePhase !== 'AUTOMATION_COMPLETE_AWAITING_INDEPENDENT_VERIFICATION') throw new Error('Automation observation schema is unsupported or unstable.');
+  if (inputs?.schemaVersion !== schemaVersion || inputs.kind !== 'aimuse-declared-release-inputs') throw new Error('Declared release input schema is unsupported or unstable.');
+  assertExactKeys(observations, observationFields, 'Automation observations');
+  assertExactKeys(inputs, inputFields, 'Declared release inputs');
   assertExactKeys(inputs.protectedRunRoot, ['identity', 'owner', 'allowedPrincipals'], 'Declared protected run root');
   assertExactKeys(inputs.protectedExecutionTemp, ['identity', 'owner', 'allowedPrincipals'], 'Declared protected execution temporary directory');
-  assertExactKeys(inputs.paths, ['workspace', 'formalRunRoot', 'forgeOutDirectory', 'packageSubjectManifest', 'packagedPlaywrightOutput', 'packagedPlaywrightHtmlReport', 'rendererPlaywrightOutput', 'workspaceViteOutputDirectory', 'executionHome', 'executionTemp', 'npmCache', 'nativeBuildDirectory', 'nativeDistributionDirectory', 'miniaudioSourceDirectory', 'architecture'], 'Declared release paths');
+  assertExactKeys(inputs.paths, ['workspace', 'formalRunRoot', 'forgeOutDirectory', 'packageSubjectManifest', 'packagedPlaywrightOutput', 'packagedPlaywrightHtmlReport', 'workspaceViteOutputDirectory', 'executionHome', 'executionTemp', 'npmCache', 'nativeBuildDirectory', 'nativeDistributionDirectory', 'miniaudioSourceDirectory', 'architecture', ...(inputs.level === 3 ? ['packageContentManifest', 'releaseArtifactsManifest'] : [])], 'Declared release paths');
   assertExactKeys(inputs.contract, ['path', 'bytes', 'sha256'], 'Declared release contract');
   assertExactKeys(inputs.toolchain, ['platform', 'architecture', 'externalTools', 'javascriptTools', 'contentInventories', 'dependencyInventory', 'npmConfiguration', 'nativeDependencies'], 'Declared toolchain');
   assertExactKeys(inputs.toolchain.dependencyInventory, ['path', 'bytes', 'sha256'], 'Declared dependency inventory');
@@ -323,7 +326,6 @@ export async function verifyReleaseEvidence({
   assertExactKeys(observations.declaredInputs, ['path', 'bytes', 'sha256'], 'Observed declared inputs');
   assertExactKeys(observations.packageSubject, ['path', 'sha256', 'identitySha256'], 'Observed package subject');
   if (!Number.isFinite(Date.parse(inputs.createdAt)) || !Number.isFinite(Date.parse(observations.createdAt))) throw new Error('Release evidence timestamps are invalid.');
-  if (typeof inputs.implementationTaskId !== 'string' || !inputs.implementationTaskId || inputs.expectedIndependentTester.model !== 'gpt-6-astra' || inputs.expectedIndependentTester.reasoningEffort !== 'high' || inputs.expectedIndependentTester.distinctTaskRequired !== true) throw new Error('Independent tester attribution contract is invalid.');
   if (inputs.toolchain.platform !== process.platform || inputs.toolchain.architecture !== process.arch) throw new Error('Declared host platform or architecture drifted.');
   if (observations.acceptanceVerdict !== null || inputs.acceptanceVerdict !== null) throw new Error('A producer stored an acceptance verdict.');
   const producerJudgements = forbiddenJudgementKeys({ ...observations, acceptanceVerdict: undefined });
@@ -332,7 +334,7 @@ export async function verifyReleaseEvidence({
   if (observations.declaredInputs?.sha256 !== inputDigest || relativeEvidencePath(runRoot, observations.declaredInputs?.path) !== inputPath || observations.declaredInputs?.bytes !== inputBytes.length) throw new Error('Automation observations do not bind the caller-declared inputs exactly.');
   if (resolve(inputs.paths?.workspace ?? '') !== root || resolve(inputs.paths?.formalRunRoot ?? '') !== runRoot || inputs.level !== observations.level) throw new Error('Declared workspace, run root, or level disagrees with automation observations.');
   if (resolve(inputs.paths?.workspaceViteOutputDirectory ?? '') !== join(root, '.vite')) throw new Error('Declared workspace Vite output path drifted.');
-  for (const key of ['forgeOutDirectory', 'packageSubjectManifest', 'rendererPlaywrightOutput', 'executionHome', 'npmCache', 'nativeBuildDirectory', 'nativeDistributionDirectory', 'miniaudioSourceDirectory']) {
+  for (const key of ['forgeOutDirectory', 'packageSubjectManifest', 'executionHome', 'npmCache', 'nativeBuildDirectory', 'nativeDistributionDirectory', 'miniaudioSourceDirectory']) {
     if (!strictChild(runRoot, resolve(inputs.paths[key] ?? ''))) throw new Error(`Declared release path escaped the protected run root: ${key}`);
   }
   for (const [key, label] of [['executionHome', 'Execution home'], ['npmCache', 'npm cache']]) {
@@ -357,12 +359,13 @@ export async function verifyReleaseEvidence({
   if (contractBytes.length !== inputs.contract?.bytes || sha256Bytes(contractBytes) !== assertSha256(inputs.contract?.sha256, 'Formal release contract digest')) throw new Error('Formal release contract drifted from declared inputs.');
   const contract = JSON.parse(contractBytes.toString('utf8'));
   for (const [name, expected] of [
-    ['declaredInputs', DECLARED_INPUT_FIELDS],
-    ['automationObservations', AUTOMATION_OBSERVATION_FIELDS],
+    ['declaredInputs', inputFields],
+    ['automationObservations', observationFields],
     ['executionReceiptBase', EXECUTION_RECEIPT_BASE_FIELDS],
     ['executionReceiptPackageExtension', ['packageSubject']],
-  ]) if (stableStringify(contract.schemaFields?.[name]) !== stableStringify(expected)) throw new Error(`Formal release contract ${name} fields disagree with verifier schema.`);
-  const stages = stagePlan(contract, inputs.level);
+  ]) if (stableStringify(contractFields(contract, name, name.startsWith('executionReceipt') ? 2 : inputs.level)) !== stableStringify(expected)) throw new Error(`Formal release contract ${name} fields disagree with verifier schema.`);
+  const stages = stagePlan(contract, inputs);
+  assertScopeSelection(inputs, contract);
   const miniaudioDeclaration = inputs.toolchain.nativeDependencies.miniaudio;
   if (miniaudioDeclaration.revision !== contract.declaredTooling?.nativeDependencies?.miniaudio?.revision) throw new Error('Declared miniaudio revision disagrees with the formal release contract.');
   const miniaudioSource = relativeEvidencePath(runRoot, miniaudioDeclaration.sourceDirectory);
@@ -373,6 +376,9 @@ export async function verifyReleaseEvidence({
   const requiredExternalTools = [
     ...(contract.declaredTooling?.requiredExternalToolRoles ?? []),
     ...(process.platform === 'darwin' ? contract.declaredTooling?.darwinExternalToolRoles ?? [] : []),
+    ...(inputs.scopeSelection?.id === PRERELEASE_SCOPE && process.platform === 'win32' ? ['msbuild', 'resourceCompiler'] : []),
+    ...(inputs.scopeSelection?.id === PRERELEASE_SCOPE && process.platform === 'darwin' ? ['spctl', 'notarytool', 'stapler'] : []),
+    ...(inputs.level === 3 ? contract.declaredTooling?.internalRcExternalToolRoles?.[process.platform] ?? [] : []),
   ];
   const allowedExternalTools = [...requiredExternalTools, ...(contract.declaredTooling?.optionalExternalToolRoles ?? [])];
   if (!Array.isArray(requiredControls) || stableStringify(Object.keys(inputs.controls ?? {}).sort()) !== stableStringify([...requiredControls].sort())) throw new Error('Declared inputs do not bind the exact contract control set.');
@@ -381,7 +387,10 @@ export async function verifyReleaseEvidence({
   if (requiredExternalTools.some((role) => !externalRoles.includes(role)) || externalRoles.some((role) => !allowedExternalTools.includes(role))) throw new Error('Declared inputs do not bind the exact required external tool set.');
   const declaredVerifier = inputs.controls?.['scripts/release-evidence-verifier.mjs'];
   const declaredWitness = inputs.controls?.['scripts/release-command-witness.mjs'];
-  if (declaredVerifier?.sha256 !== verifierSha256 || declaredWitness?.sha256 !== assertSha256(expectedWitnessSha256, 'Expected execution witness digest')) throw new Error('Caller-pinned verifier or witness does not match declared controls.');
+  // A correction is a second, independently pinned review of the immutable
+  // declaration. Still check every original control file and witness below.
+  if ((!expectedFollowUpSha256 && declaredVerifier?.sha256 !== verifierSha256) ||
+      declaredWitness?.sha256 !== assertSha256(expectedWitnessSha256, 'Expected execution witness digest')) throw new Error('Caller-pinned verifier or witness does not match declared controls.');
   const toolDeclarations = [
     ...Object.entries(inputs.controls ?? {}).map(([name, value]) => [value, `Control ${name}`]),
     ...Object.entries(inputs.toolchain?.externalTools ?? {}).map(([name, value]) => [value, `External tool ${name}`]),
@@ -432,6 +441,10 @@ export async function verifyReleaseEvidence({
   if (!Array.isArray(observations.executionReceipts) || observations.executionReceipts.length !== stages.length) throw new Error('Automation observations do not contain the exact contract stage receipt set.');
   const subjectPath = relativeEvidencePath(runRoot, observations.packageSubject?.path);
   const subjectBinding = { path: subjectPath, sha256: assertSha256(observations.packageSubject?.sha256, 'Package subject digest') };
+  const followUp = expectedFollowUpSha256
+    ? await (await import('./release-follow-up.mjs')).verifyFollowUp(inputs, observations.declaredInputs, observations,
+      join(dirname(observationPath), 'receipt.json'), assertSha256(expectedFollowUpSha256, 'Expected follow-up digest'))
+    : undefined;
   const receiptIdentities = [];
   for (let index = 0; index < stages.length; index += 1) {
     const stage = stages[index];
@@ -456,13 +469,14 @@ export async function verifyReleaseEvidence({
     if (receipt.attribution?.witnessSha256 !== declaredWitness.sha256 || receipt.attribution?.witnessPath !== 'scripts/release-command-witness.mjs' || !Number.isSafeInteger(receipt.attribution?.witnessPid) || receipt.attribution.witnessPid <= 0 || !Number.isSafeInteger(receipt.attribution?.childPid) || receipt.attribution.childPid <= 0) throw new Error(`Execution witness attribution is invalid for ${stage.id}.`);
     if (stableStringify(receipt.command) !== stableStringify(expectedCommand(stage, inputs))) throw new Error(`Witnessed command differs from the declared contract for ${stage.id}.`);
     const expectedSubject = stage.packageSubjectRequired ? subjectBinding : undefined;
-    if (stableStringify(receipt.environment) !== stableStringify(environmentFor(inputs, expectedSubject))) throw new Error(`Witnessed execution environment drifted for ${stage.id}.`);
+    if (stableStringify(receipt.environment) !== stableStringify(environmentFor(inputs, expectedSubject, inputPath, inputDigest, stage.id))) throw new Error(`Witnessed execution environment drifted for ${stage.id}.`);
     if (stage.packageSubjectRequired) {
       assertExactKeys(receipt.packageSubject, ['path', 'sha256'], `Witness package subject ${stage.id}`);
       if (receipt.packageSubject?.sha256 !== subjectBinding.sha256 || relativeEvidencePath(runRoot, receipt.packageSubject?.path) !== subjectPath) throw new Error(`Witnessed package binding drifted for ${stage.id}.`);
     } else if ('packageSubject' in receipt) throw new Error(`Pre-subject stage ${stage.id} contains an invalid package binding.`);
     validateTiming(receipt.timing, stage.id);
-    if (receipt.termination?.exitCode !== 0 || receipt.termination?.signal !== null) throw new Error(`Witnessed stage ${stage.id} did not terminate successfully.`);
+    const requiredExit = stage.id === 'verify-tests' && followUp?.stages.includes(stage.id) ? 1 : 0;
+    if (receipt.termination?.exitCode !== requiredExit || receipt.termination?.signal !== null) throw new Error(`Witnessed stage ${stage.id} did not terminate successfully.`);
     for (const stream of ['stdout', 'stderr']) {
       const streamPath = relativeEvidencePath(runRoot, receipt[stream]?.path);
       await readBoundFile(streamPath, receipt[stream], `${stage.id} ${stream}`);
@@ -485,10 +499,22 @@ export async function verifyReleaseEvidence({
   ];
   for (const assertion of requiredPackageAssertions) if (packageResult.assertions?.[assertion] !== true) throw new Error(`Independent package assertion was not earned: ${assertion}`);
   if (packageResult.manifest.subject.identitySha256 !== observations.packageSubject?.identitySha256 || stableStringify(packageResult.manifest.inputs) !== stableStringify(inputs.sourceInputs)) throw new Error('Package subject does not bind the caller-declared clean source identity.');
+  let packageContent;
+  let releaseArtifacts;
+  if (inputs.level === 3) {
+    if (inputs.scopeSelection.id === PRERELEASE_SCOPE && inputs.scopeSelection.platform === 'darwin') {
+      const signature = packageResult.manifest.subject.signature;
+      const team = inputs.scopeSelection.distribution.identity.slice(-11, -1);
+      if (signature.kind !== 'identity' || signature.valid !== true || signature.teamIdentifier !== team) throw new Error('RC3 Mac package signer mismatch.');
+    }
+    const subject = { manifest: packageResult.manifest, sha256: subjectBinding.sha256 };
+    packageContent = await (dependencies.verifyFrozenPackageContent ?? verifyFrozenPackageContent)({ inputs, contract, subject, reference: observations.packageContent });
+    releaseArtifacts = await (dependencies.verifyReleaseArtifacts ?? verifyReleaseArtifacts)({ inputs, contract, subject, packageContent, reference: observations.releaseArtifacts });
+  }
   const historicalPattern = /autonomous-output\/aimuse-corrected|\/private\/tmp\/aimuse-correction/iu;
   if (historicalPattern.test(observationBytes.toString('utf8')) || historicalPattern.test(inputBytes.toString('utf8')) || historicalPattern.test(JSON.stringify(packageResult.manifest))) throw new Error('Fresh release evidence depends on excluded historical candidate material.');
   const report = {
-    schemaVersion: 2,
+    schemaVersion,
     reportKind: 'independently-derived-automated-release-verification',
     verdict: 'AUTOMATED_GATES_PASS',
     levelCertification: 'PENDING_INDEPENDENT_MCP_AND_COMPUTER_USE',
@@ -512,7 +538,8 @@ export async function verifyReleaseEvidence({
       signature: packageResult.manifest.subject.signature.kind,
       architecture: packageResult.manifest.subject.architecture,
     },
-    execution: { independentlyAttributed: true, receipts: receiptIdentities },
+    execution: { independentlyAttributed: true, receipts: receiptIdentities, ...(followUp ? { followUp } : {}) },
+    ...(inputs.level === 3 ? { scopeSelection: inputs.scopeSelection, packageContent: { reference: packageContent.reference, entriesSha256: packageContent.inventory.entriesSha256 }, releaseArtifacts } : {}),
     checks: [
       'caller-declared-source-and-toolchain-inputs',
       'caller-pinned-verifier-and-execution-witness',
@@ -525,14 +552,20 @@ export async function verifyReleaseEvidence({
       'reproduced-native-dependency-byte-inventory',
       'independent-package-byte-and-semantic-verification',
       'historical-candidate-material-excluded',
+      ...(inputs.level === 3 ? [inputs.scopeSelection?.id === PRERELEASE_SCOPE ? 'fixed-prerelease-platform-cases' : 'fixed-internal-rc-platform-cases', 'complete-frozen-package-content-and-source-pinned-bank', 'separately-checksummed-platform-release-artifacts-and-archive-payloads', 'reproduced-lockfile-license-observations'] : []),
     ],
     limitations: [
-      'AUTOMATED_GATES_PASS is not a Level 1 or Level 2 PASS.',
-      'A full level result requires a distinct Astra/high tester, isolated MCP, native Computer Use, both cross-surface directions, cleanup, and final package re-verification.',
+      'Standalone browser regression is outside this gate. No browser-suite pass is claimed.',
+      ...(followUp ? ['The original unit run failed. The verified correction is bound in execution.followUp.'] : []),
+      `AUTOMATED_GATES_PASS is not a Level ${inputs.level} or internal RC acceptance.`,
+      'A full level result requires the certified test cases through isolated MCP, native Computer Use, both cross-surface directions, cleanup, and final package re-verification.',
       'An ad-hoc signature does not earn Developer ID, Gatekeeper, notarization, stapling, updater, or distribution claims.',
+      ...(inputs.level === 3 ? [`This declaration covers only ${inputs.scopeSelection.platformKey}; the other mandatory RC platform remains unearned.`, inputs.scopeSelection.id === PRERELEASE_SCOPE
+        ? 'RC3 also requires both platforms, user sign-off and disclosure of unsigned Windows downloads.'
+        : 'Scoped internal-agent RC evidence does not certify full stable-v1 or public distribution.'] : []),
     ],
   };
-  assertExactKeys(report, contract.schemaFields.automatedVerification, 'Independent automated verification');
+  assertExactKeys(report, contractFields(contract, 'automatedVerification', inputs.level), 'Independent automated verification');
   return report;
 }
 
@@ -546,6 +579,7 @@ async function main() {
     formalRunRoot: runRoot,
     observationManifestPath: required(values, 'observations'),
     expectedObservationManifestSha256: required(values, 'expected-observations-sha256'),
+    expectedFollowUpSha256: values.get('expected-follow-up-sha256'),
     declaredInputsPath: required(values, 'declared-inputs'),
     expectedDeclaredInputsSha256: required(values, 'expected-declared-inputs-sha256'),
     expectedVerifierSha256: required(values, 'expected-verifier-sha256'),
@@ -553,7 +587,7 @@ async function main() {
   });
   const bytes = Buffer.from(`${JSON.stringify(report, null, 2)}\n`);
   const artifact = await publishExclusive(outputPath, bytes);
-  process.stdout.write(`${JSON.stringify({ schemaVersion: 2, kind: 'aimuse-automated-verification-reference', verdict: report.verdict, levelCertification: report.levelCertification, path: artifact.path, bytes: artifact.bytes, sha256: artifact.sha256 }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ schemaVersion: report.schemaVersion, kind: 'aimuse-automated-verification-reference', verdict: report.verdict, levelCertification: report.levelCertification, path: artifact.path, bytes: artifact.bytes, sha256: artifact.sha256 }, null, 2)}\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch((error) => {

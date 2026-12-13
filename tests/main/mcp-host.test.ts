@@ -5,8 +5,19 @@ import { request as httpRequest, type ClientRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
-import { createId, entityBase, HUMAN_ACTOR, nowIso, type AsyncJob, type AuthorityPolicy, type GenerationProvenance, type MediaAsset, type MidiClip, type ProjectTransaction } from '@aimuse/core';
-import { decodeWav } from '../../src/main/wav';
+import { parseMidi, writeMidi, type MidiData } from 'midi-file';
+import { MAX_MIDI_IMPORT_EVENTS } from '../../src/main/midi-import';
+import { createId, createTrack, entityBase, HUMAN_ACTOR, nowIso, type AIMuseProject, type AsyncJob, type AuthorityPolicy, type GenerationProvenance, type MediaAsset, type MidiClip, type ProjectTransaction } from '@aimuse/core';
+import { decodeWav, encodeFloat32Wav } from '../../src/main/wav';
+import { makeBuiltinDevice, makeMidiClip, makeNote } from '../../src/renderer/editor-helpers';
+import { captureMidiEventPhrase, insertMidiEventPhrase, prepareMidiEventCut, performMidiEventCut } from '../../src/renderer/midi-event-phrase';
+import { captureMidiEventTransform, transformMidiEvents } from '../../src/renderer/midi-event-transform';
+import { midiEventsMove, moveMidiEvents } from '../../src/renderer/midi-event-gesture';
+import { parseMidiEventClipboard, serializeMidiEventClipboard } from '../../src/common/midi-event-clipboard';
+import { automationClipboardFromSelection, automationClipboardTarget, automationPhraseFromClipboard, duplicateAutomationPhrase } from '../../src/renderer/automation-duplication';
+import { makeDeviceAutomation } from '../../src/renderer/automation-parameter';
+import { prepareAutomationCut, performAutomationCut } from '../../src/renderer/automation-cut';
+import { parseAutomationClipboard, serializeAutomationClipboard } from '../../src/common/automation-clipboard';
 import { AudioEngineController } from '../../src/main/audio-engine';
 import { AuthorityManager } from '../../src/main/authority-manager';
 import { ExportManager } from '../../src/main/export-manager';
@@ -25,6 +36,7 @@ interface NotificationStream { messages: RpcResponse[]; done: Promise<void>; abo
 interface RawHttpResponse { status: number; headers: Record<string, string | string[] | undefined>; body: string }
 
 describe('authenticated localhost MCP contract', () => {
+  let uiAttached = false;
   let root: string;
   let audio: AudioEngineController;
   let projects: ProjectService;
@@ -39,8 +51,9 @@ describe('authenticated localhost MCP contract', () => {
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'aimuse-mcp-'));
     audio = new AudioEngineController();
+    uiAttached = false;
     projects = new ProjectService({
-      appVersion: 'test', checkpointRoot: join(root, 'checkpoints'),
+      isUiAttached: () => uiAttached, appVersion: 'test', checkpointRoot: join(root, 'checkpoints'),
       journal: new RecoveryJournal(join(root, 'recovery')),
       trace: new TransactionTraceStore(join(root, 'traces')), audio,
     });
@@ -203,6 +216,898 @@ describe('authenticated localhost MCP contract', () => {
   let sequence = 0;
   function createRequestId(): number { sequence += 1; return sequence; }
 
+  it('exposes project source cue authoring through authenticated schemas, asset locks, atomic guarded edits and actor history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    const actor = (await call('session_manage', { action: 'join', name: 'Source cue composer' })).actor as { id: string }; const project = projects.getActiveProject()!;
+    const bytes = encodeFloat32Wav([new Float32Array(16)], 48000); const path = join(root, 'cue-source.wav'); await writeFile(path, bytes);
+    const asset: MediaAsset = { ...entityBase('asset'), kind: 'audio', name: 'Cue source', mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, storage: 'linked', externalPath: path, sampleRate: 48000, channels: 1, durationSamples: 16, sampleCues: [{ id: 7, frame: 12, label: 'Tail é' }, { id: 0, frame: 0, label: 'Attack' }] };
+    expect(await projects.apply({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Seed source cue metadata', createdAt: nowIso(), checkpointPolicy: 'none', operations: [{ kind: 'asset.add', asset }] }, HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); projects.registerAssetSource(asset.id, path);
+    const schemas = (await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'asset.cue.update' })).schemas as Record<string, { properties: Record<string, any>; required: string[] }>;
+    const schema = schemas['asset.cue.update']; expect(schema.required).toEqual(expect.arrayContaining(['assetId', 'cueId', 'changes'])); expect(schema.required).not.toContain('expectedRevision'); expect(schema.properties.cueId).toMatchObject({ type: 'integer', minimum: 0, maximum: 0xffff_ffff }); expect(schema.properties.changes.additionalProperties).toBe(false); expect(schema.properties.changes.properties.frame).toMatchObject({ type: 'integer', minimum: 0, maximum: 0xffff_ffff }); expect(schema.properties.changes.properties.label.anyOf).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'null' }), expect.objectContaining({ type: 'string', maxLength: 500 })]));
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Edit project source cue', commitMode: 'direct', operations }); const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject;
+    const operation = { kind: 'asset.cue.update', assetId: asset.id, cueId: 0, expectedRevision: 0, changes: { frame: 3, label: null } }; const before = await read(); const lock = projects.acquireLock({ projectId: project.id, entityIds: [asset.id] }); expect(lock.acquired).toBe(true); expect(await apply([operation])).toMatchObject({ status: 'locked' }); expect(await read()).toEqual(before); projects.releaseLock(lock.lockId!);
+    expect(await apply([{ ...operation, changes: { frame: 3, sha256: 'b'.repeat(64) } }])).toMatchObject({ status: 'conflict' }); expect(await apply([{ kind: 'project.rename', name: 'Must roll back' }, { ...operation, cueId: 9 }])).toMatchObject({ status: 'conflict' }); expect(await read()).toEqual(before);
+    expect(await apply([operation])).toMatchObject({ status: 'committed' }); const changed = await read(); expect(changed.assets[asset.id]).toMatchObject({ revision: 1, createdBy: HUMAN_ACTOR.id, updatedBy: actor.id, sha256: asset.sha256, externalPath: path, sampleCues: [{ id: 7, frame: 12, label: 'Tail é' }, { id: 0, frame: 3 }] }); expect(changed.activity.at(-1)?.actor.id).toBe(actor.id);
+    expect(await apply([{ kind: 'project.rename', name: 'Must roll back' }, operation])).toMatchObject({ status: 'conflict' }); expect(await read()).toEqual(changed);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).assets[asset.id].sampleCues).toEqual(asset.sampleCues); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).assets[asset.id].sampleCues).toEqual(changed.assets[asset.id].sampleCues); expect(await readFile(path)).toEqual(bytes);
+  });
+
+  it('exposes and enforces optional Sampler source guards through authenticated atomic edits and history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined();
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    const actor = (await call('session_manage', { action: 'join', name: 'Guarded Sampler composer' })).actor as { id: string };
+    const project = (await call('project_observe', {})).project as AIMuseProject;
+    const path = join(root, 'sampler-source.wav'); const bytes = encodeFloat32Wav([new Float32Array(16)], 48000); await writeFile(path, bytes);
+    const asset: MediaAsset = { ...entityBase('asset'), kind: 'audio', name: 'Sample.wav', mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, storage: 'linked', externalPath: path, sampleRate: 48000, channels: 1, durationSamples: 16 };
+    const device = makeBuiltinDevice(project.trackOrder[0], 'sampler');
+    expect(await projects.apply({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Seed source fixture', createdAt: nowIso(), checkpointPolicy: 'none', operations: [{ kind: 'asset.add', asset }, { kind: 'device.add', device }] }, HUMAN_ACTOR)).toMatchObject({ status: 'committed' });
+    projects.registerAssetSource(asset.id, path);
+    const schemas = (await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'device.update' })).schemas as Record<string, { properties: Record<string, Record<string, unknown>>; required: string[] }>;
+    expect(schemas['device.update'].properties.expectedAssetRevision).toMatchObject({ type: 'integer', minimum: 0 });
+    expect(String(schemas['device.update'].properties.expectedAssetRevision.description)).toContain('effective configured Sampler'); expect(schemas['device.update'].required).not.toContain('expectedAssetRevision');
+    expect(JSON.stringify(await call('aimuse_help', { topic: 'composition' }))).toContain('For Sampler device.update');
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Select guarded Sampler range', commitMode: 'direct', operations });
+    const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject;
+    const sampler = { assetId: asset.id, rootNote: 60, sourceStartSample: 2, sourceDurationSamples: 8, reverse: true, loopEnabled: true }; const before = await read();
+    expect(await apply([{ kind: 'project.rename', name: 'Must roll back' }, { kind: 'device.update', deviceId: device.id, expectedRevision: 0, expectedAssetRevision: 1, changes: { sampler } }])).toMatchObject({ status: 'conflict' });
+    expect(await read()).toEqual(before);
+    expect(await apply([{ kind: 'device.update', deviceId: device.id, expectedRevision: 0, expectedAssetRevision: -1, changes: { sampler } }])).toMatchObject({ status: 'conflict' }); expect(await read()).toEqual(before);
+    expect(await apply([{ kind: 'device.update', deviceId: device.id, expectedRevision: 0, expectedAssetRevision: 0, changes: { sampler } }])).toMatchObject({ status: 'committed' });
+    const selected = await read(); expect(selected.devices[device.id]).toMatchObject({ sampler, revision: 1, updatedBy: actor.id }); expect(selected.assets).toEqual(before.assets); expect(selected.activity.at(-1)?.actor.id).toBe(actor.id);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].sampler).toBeUndefined();
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].sampler).toEqual(sampler); expect((await read()).assets).toEqual(before.assets);
+    expect(await readFile(path)).toEqual(bytes);
+  });
+
+  it('exposes bounded Sampler loop crossfades through authenticated schemas, device locks, atomic refusal and attributed history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined();
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    const actor = (await call('session_manage', { action: 'join', name: 'Crossfade composer' })).actor as { id: string };
+    const project = (await call('project_observe', {})).project as AIMuseProject;
+    const path = join(root, 'crossfade-source.wav'); const bytes = encodeFloat32Wav([Float32Array.from({ length: 16 }, (_, i) => i / 32)], 48000); await writeFile(path, bytes);
+    const asset: MediaAsset = { ...entityBase('asset'), kind: 'audio', name: 'Crossfade.wav', mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, storage: 'linked', externalPath: path, sampleRate: 48000, channels: 1, durationSamples: 16 };
+    const device = makeBuiltinDevice(project.trackOrder[0], 'sampler');
+    expect(await projects.apply({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Seed crossfade fixture', createdAt: nowIso(), checkpointPolicy: 'none', operations: [{ kind: 'asset.add', asset }, { kind: 'device.add', device }] }, HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); projects.registerAssetSource(asset.id, path);
+    const schemas = (await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'device.update' })).schemas as Record<string, { properties: { changes: { properties: { sampler: { properties: Record<string, unknown>; required: string[] } } } } }>;
+    const samplerSchema = schemas['device.update'].properties.changes.properties.sampler;
+    const rendering = JSON.stringify(await call('aimuse_help', { topic: 'rendering' })); expect(rendering).toContain('loopCrossfadeSamples'); expect(rendering).toContain('shortens each repeated period');
+    expect(samplerSchema.properties.loopCrossfadeSamples).toMatchObject({ type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER }); expect(samplerSchema.required).not.toContain('loopCrossfadeSamples');
+    const sampler = { assetId: asset.id, rootNote: 60, sourceStartSample: 2, sourceDurationSamples: 8, reverse: true, loopEnabled: true, loopCrossfadeSamples: 4 };
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Select loop crossfade', commitMode: 'direct', operations });
+    const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject; const before = await read();
+    const operation = { kind: 'device.update', deviceId: device.id, expectedRevision: 0, expectedAssetRevision: 0, changes: { sampler } };
+    expect(await apply([{ kind: 'project.rename', name: 'Must roll back' }, { ...operation, changes: { sampler: { ...sampler, loopCrossfadeSamples: 5 } } }])).toMatchObject({ status: 'conflict' }); expect(await read()).toEqual(before);
+    const lock = projects.acquireLock({ projectId: project.id, entityIds: [device.id] }); expect(lock.acquired).toBe(true);
+    try { expect(await apply([operation])).toMatchObject({ status: 'locked', conflict: { entityId: device.id } }); expect(await read()).toEqual(before); }
+    finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply([operation])).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id]).toMatchObject({ sampler, revision: 1, updatedBy: actor.id }); expect((await read()).assets).toEqual(before.assets);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].sampler).toBeUndefined();
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].sampler).toEqual(sampler); expect(await readFile(path)).toEqual(bytes);
+  });
+
+  it('exposes fractional Drum Rack pad tuning through authenticated bounds, device locks, atomic edits and attributed history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined();
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    const actor = (await call('session_manage', { action: 'join', name: 'Tuned drum composer' })).actor as { id: string }; const project = (await call('project_observe', {})).project as AIMuseProject;
+    const path = join(root, 'tuning-source.wav'); const bytes = encodeFloat32Wav([new Float32Array(16)], 48000); await writeFile(path, bytes);
+    const asset: MediaAsset = { ...entityBase('asset'), kind: 'audio', name: 'Tuning.wav', mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, storage: 'linked', externalPath: path, sampleRate: 48000, channels: 1, durationSamples: 16 }; const device = makeBuiltinDevice(project.trackOrder[0], 'drum-rack');
+    expect(await projects.apply({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Seed tuning source', createdAt: nowIso(), checkpointPolicy: 'none', operations: [{ kind: 'asset.add', asset }, { kind: 'device.add', device }] }, HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); projects.registerAssetSource(asset.id, path);
+    const schemas = (await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'device.update' })).schemas as Record<string, { properties: { changes: { properties: { drumRack: { properties: { pads: { items: { properties: Record<string, unknown>; required: string[] } } } } } } } }>;
+    const padSchema = schemas['device.update'].properties.changes.properties.drumRack.properties.pads.items; expect(padSchema.properties.tuneSemitones).toMatchObject({ type: 'number', minimum: -48, maximum: 48 }); expect(padSchema.required).not.toContain('tuneSemitones'); expect(JSON.stringify(await call('aimuse_help', { topic: 'rendering' }))).toContain('tuneSemitones');
+    const pads = [{ note: 0, assetId: asset.id, gainDb: -3, tuneSemitones: 0.25 }, { note: 127, assetId: asset.id }];
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Tune pads', commitMode: 'direct', operations }); const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject; const before = await read();
+    const operation = { kind: 'device.update', deviceId: device.id, expectedRevision: 0, changes: { drumRack: { pads } } };
+    expect(await apply([{ kind: 'project.rename', name: 'Must roll back' }, { ...operation, changes: { drumRack: { pads: [{ ...pads[0], tuneSemitones: 48.001 }] } } }])).toMatchObject({ status: 'conflict' }); expect(await read()).toEqual(before);
+    const lock = projects.acquireLock({ projectId: project.id, entityIds: [device.id] }); expect(lock.acquired).toBe(true); try { expect(await apply([operation])).toMatchObject({ status: 'locked', conflict: { entityId: device.id } }); expect(await read()).toEqual(before); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply([operation])).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id]).toMatchObject({ drumRack: { pads }, updatedBy: actor.id }); expect((await read()).assets).toEqual(before.assets); expect((await read()).clips).toEqual(before.clips);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].drumRack).toEqual(device.drumRack);
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].drumRack).toEqual({ pads }); expect(await readFile(path)).toEqual(bytes);
+  });
+
+  it('exposes Drum Rack choke groups through authenticated integer bounds, device locks, atomic edits and attributed history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined();
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    const actor = (await call('session_manage', { action: 'join', name: 'Grouped drum composer' })).actor as { id: string }; const project = (await call('project_observe', {})).project as AIMuseProject;
+    const path = join(root, 'grouped-source.wav'); const bytes = encodeFloat32Wav([new Float32Array(16)], 48000); await writeFile(path, bytes);
+    const asset: MediaAsset = { ...entityBase('asset'), kind: 'audio', name: 'Grouped.wav', mimeType: 'audio/wav', sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length, storage: 'linked', externalPath: path, sampleRate: 48000, channels: 1, durationSamples: 16 }; const device = makeBuiltinDevice(project.trackOrder[0], 'drum-rack');
+    expect(await projects.apply({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Seed grouped source', createdAt: nowIso(), checkpointPolicy: 'none', operations: [{ kind: 'asset.add', asset }, { kind: 'device.add', device }] }, HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); projects.registerAssetSource(asset.id, path);
+    const schemas = (await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'device.update' })).schemas as Record<string, { properties: { changes: { properties: { drumRack: { properties: { pads: { items: { properties: Record<string, unknown>; required: string[] } } } } } } } }>;
+    const padSchema = schemas['device.update'].properties.changes.properties.drumRack.properties.pads.items; expect(padSchema.properties.chokeGroup).toMatchObject({ type: 'integer', minimum: 0, maximum: 16 }); expect(padSchema.required).not.toContain('chokeGroup'); const rendering = JSON.stringify(await call('aimuse_help', { topic: 'rendering' })); expect(rendering).toContain('chokeGroup'); expect(rendering).toContain('track.clipIds'); expect(rendering).toContain('Hard cuts may click');
+    const pads = [{ note: 0, assetId: asset.id, chokeGroup: 0 }, { note: 36, assetId: asset.id, gainDb: -3, tuneSemitones: 0.25, chokeGroup: 16 }, { note: 127, assetId: asset.id, chokeGroup: 16 }];
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Group pads', commitMode: 'direct', operations }); const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject; const before = await read(); const operation = { kind: 'device.update', deviceId: device.id, expectedRevision: 0, changes: { drumRack: { pads } } };
+    for (const chokeGroup of [-1, 0.5, 17]) { expect(await apply([{ kind: 'project.rename', name: 'Must roll back' }, { ...operation, changes: { drumRack: { pads: [{ ...pads[1], chokeGroup }] } } }])).toMatchObject({ status: 'conflict' }); expect(await read()).toEqual(before); }
+    const lock = projects.acquireLock({ projectId: project.id, entityIds: [device.id] }); expect(lock.acquired).toBe(true); try { expect(await apply([operation])).toMatchObject({ status: 'locked', conflict: { entityId: device.id } }); expect(await read()).toEqual(before); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply([operation])).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id]).toMatchObject({ drumRack: { pads }, updatedBy: actor.id }); expect((await read()).assets).toEqual(before.assets); expect((await read()).clips).toEqual(before.clips);
+    const committed = await read(); expect(await apply([{ ...operation, changes: { drumRack: { pads: [] } } }])).toMatchObject({ status: 'conflict' }); expect(await read()).toEqual(committed);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].drumRack).toEqual(device.drumRack); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).devices[device.id].drumRack).toEqual({ pads }); expect(await readFile(path)).toEqual(bytes);
+  });
+
+  it('exposes automation bypass through authenticated schemas, guarded edits and actor history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    const joined = await call('session_manage', { action: 'join', name: 'Automation bypass composer' }); const actor = joined.actor as { id: string };
+    const project = (await call('project_observe', {})).project as AIMuseProject;
+    for (const operationKind of ['automation.lane.add', 'automation.lane.update']) expect(JSON.stringify((await call('aimuse_help', { topic: 'operation-schemas', operationKind })).schemas)).toContain('bypassed');
+    expect(JSON.stringify(await call('aimuse_help', { topic: 'rendering' }))).toContain('changes.bypassed=true');
+    const point = { ...entityBase('point'), tick: 0, value: 0.5, curve: 'hold' };
+    const lane = { ...entityBase('lane'), trackId: project.trackOrder[0], target: { kind: 'track', parameter: 'gainDb' }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: false };
+    expect(await call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Add legacy-style lane', operations: [{ kind: 'automation.lane.add', lane }] })).toMatchObject({ status: 'committed' });
+    const current = () => projects.getActiveProject()!.automationLanes[lane.id]; const before = structuredClone(current()); expect(before.bypassed).toBeUndefined(); expect(before.createdBy).toBe(actor.id);
+    const apply = (bypassed: boolean, expectedRevision: number) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Toggle automation bypass', operations: [{ kind: 'automation.lane.update', laneId: lane.id, changes: { bypassed }, expectedRevision }] });
+    const lock = projects.acquireLock({ projectId: project.id, entityIds: [lane.id] }); expect(lock.acquired).toBe(true);
+    try { expect(await apply(true, before.revision)).toMatchObject({ status: 'locked', conflict: { entityId: lane.id, retryable: true } }); expect(current()).toEqual(before); }
+    finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply(true, before.revision + 1)).toMatchObject({ status: 'conflict' }); expect(current()).toEqual(before);
+    expect(await apply(true, before.revision)).toMatchObject({ status: 'committed' }); expect(current()).toMatchObject({ bypassed: true, updatedBy: actor.id, visible: false, armed: false }); expect(current().points).toEqual(before.points);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(current().bypassed).toBeUndefined();
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(current().bypassed).toBe(true);
+    const revision = projects.getActiveProject()!.revision;
+    const invalid = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name: 'project_apply', arguments: { projectId: project.id, clientOperationId: createId('op'), label: 'Invalid bypass', operations: [{ kind: 'automation.lane.update', laneId: lane.id, changes: { bypassed: 'true' } }] } } }, sessionId);
+    expect((invalid.message?.result?.structuredContent as { data: Record<string, unknown> }).data).toMatchObject({ status: 'conflict' }); expect(JSON.stringify(invalid.message?.result)).toContain('bypassed'); expect(projects.getActiveProject()!.revision).toBe(revision);
+    expect(await apply(false, current().revision)).toMatchObject({ status: 'committed' }); const observed = (await call('project_observe', {})).project as AIMuseProject;
+    expect(observed.automationLanes[lane.id]).toMatchObject({ bypassed: false, points: before.points, pointOrder: before.pointOrder });
+  });
+
+  it('authors audible Utility automation through authenticated tools with revision, lock and undo protection', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    const actor = (await call('session_manage', { action: 'join', name: 'Utility automation composer' })).actor as { id: string };
+    const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { utility: string; unsupported: string };
+    expect(capabilities.utility).toContain('min + normalized*(max-min)'); expect(capabilities.unsupported).toContain('other than Utility gain/width');
+    for (const operationKind of ['automation.lane.add', 'automation.point.upsert', 'automation.point.delete']) expect(JSON.stringify((await call('aimuse_help', { topic: 'operation-schemas', operationKind })).schemas)).toContain('expectedDeviceRevision');
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Utility', format: 'builtin', builtinKind: 'utility', bypassed: false, degraded: false, latencySamples: 0, parameters: { gain: { id: 'gain', name: 'Gain', value: 0, defaultValue: 0, min: -48, max: 24, unit: 'dB', automatable: true } } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Utility test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    expect(await apply('Add Utility phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    const baseline = await measure(); const point = { ...entityBase('point'), tick: 0, value: 0.5, curve: 'hold' };
+    const lane = { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId: 'gain' }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: false };
+    expect(await apply('Automate Utility gain', [{ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 }])).toMatchObject({ status: 'committed' });
+    const current = () => projects.getActiveProject()!.automationLanes[lane.id]; expect(current().createdBy).toBe(actor.id);
+    const automated = await measure(); expect(automated.tracks[track.id].rmsL / baseline.tracks[track.id].rmsL).toBeCloseTo(10 ** (-12 / 20), 6); expect(automated.revision).toBe(projects.getActiveProject()!.revision);
+    const update = (revision: number) => apply('Edit Utility point', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...current().points[point.id], value: 1 }, expectedRevision: revision, expectedDeviceRevision: 0 }]);
+    const before = structuredClone(current()); expect(await update(before.revision + 1)).toMatchObject({ status: 'conflict' }); expect(current()).toEqual(before);
+    expect(await apply('Rename Utility', [{ kind: 'device.update', deviceId: device.id, changes: { name: 'Renamed Utility' }, expectedRevision: 0 }])).toMatchObject({ status: 'committed' });
+    expect(await update(before.revision)).toMatchObject({ status: 'conflict' }); expect(current()).toEqual(before);
+    const lock = projects.acquireLock({ projectId: project.id, entityIds: [device.id] }); expect(lock.acquired).toBe(true);
+    try { expect(await update(before.revision)).toMatchObject({ status: 'locked' }); expect(current()).toEqual(before); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply('Bypass Utility automation', [{ kind: 'automation.lane.update', laneId: lane.id, changes: { bypassed: true }, expectedRevision: before.revision }])).toMatchObject({ status: 'committed' });
+    expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(automated.tracks[track.id]);
+  });
+
+  it('transfers device automation clipboard phrases through public edits with parameter locks, atomic history and stale Cut protection', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    const actor = (await call('session_manage', { action: 'join', name: 'Clipboard recipient' })).actor as { id: string };
+    const project = (await call('project_observe', {})).project as AIMuseProject;
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const sourceDevice = makeBuiltinDevice(project.trackOrder[0], 'utility'); const targetDevice = makeBuiltinDevice(project.trackOrder[0], 'utility'); Object.assign(targetDevice.parameters.gain, { min: -24, max: 12 });
+    expect(await apply('Add clipboard devices', [sourceDevice, targetDevice].map(device => ({ kind: 'device.add', device })))).toMatchObject({ status: 'committed' });
+    const current = () => projects.getActiveProject()!;
+    const source = makeDeviceAutomation(current(), sourceDevice.trackId, { kind: 'device', deviceId: sourceDevice.id, parameterId: 'gain' });
+    const points = [0.5, 2 / 3].map((value, i) => ({ ...entityBase('point'), tick: 123 + i * 654, value, curve: 'bezier' as const, tension: -0.5 })); source.points = Object.fromEntries(points.map(point => [point.id, point])); source.pointOrder = points.map(point => point.id);
+    const target = makeDeviceAutomation(current(), targetDevice.trackId, { kind: 'device', deviceId: targetDevice.id, parameterId: 'gain' });
+    expect(await apply('Add clipboard lanes', [source, target].map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' });
+    const payload = parseAutomationClipboard(serializeAutomationClipboard(automationClipboardFromSelection(current().automationLanes[source.id], source.pointOrder, current())));
+    const phrase = automationPhraseFromClipboard(payload, automationClipboardTarget(current(), target)); const inserted = duplicateAutomationPhrase(current().automationLanes[target.id], phrase, '6001');
+    const paste = () => apply('Paste device automation', inserted.operations.map(op => ({ ...op, expectedDeviceRevision: 0 })));
+    const before = structuredClone(current().automationLanes[target.id]); const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: targetDevice.id, parameterId: 'gain' } }); expect(lock.acquired).toBe(true);
+    try { expect(await paste()).toMatchObject({ status: 'locked' }); expect(current().automationLanes[target.id]).toEqual(before); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await paste()).toMatchObject({ status: 'committed' });
+    inserted.points.forEach((point, i) => expect(current().automationLanes[target.id].points[point.id]).toMatchObject({ tick: 6001 + i * 654, value: [1 / 3, 2 / 3][i], createdBy: actor.id, tension: -0.5 }));
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(current().automationLanes[target.id].pointOrder).toEqual(before.pointOrder);
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(current().automationLanes[target.id].pointOrder).toHaveLength(3);
+    let text = ''; const cutPlan = () => prepareAutomationCut(current(), current().automationLanes[source.id], source.pointOrder);
+    const actions = { write: async (value: unknown) => { text = serializeAutomationClipboard(value); return { ok: true as const }; }, mayDelete: () => true, apply: async (edit: ProjectTransaction) => (await apply(edit.label, edit.operations)).status === 'committed' };
+    const sourceLock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: sourceDevice.id, parameterId: 'gain' } }); expect(sourceLock.acquired).toBe(true);
+    try { expect(await performAutomationCut(cutPlan(), actions)).toEqual({ status: 'copied', reason: 'rejected' }); expect(current().automationLanes[source.id].pointOrder).toEqual(source.pointOrder); } finally { projects.releaseLock(sourceLock.lockId!); }
+    expect(parseAutomationClipboard(text)).toEqual(payload); expect(await performAutomationCut(cutPlan(), actions)).toEqual({ status: 'cut' }); expect(current().automationLanes[source.id].pointOrder).toEqual([]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(current().automationLanes[source.id].pointOrder).toEqual(source.pointOrder);
+    const stale = cutPlan(); const beforeStale = structuredClone(current().automationLanes[source.id]);
+    expect(await performAutomationCut(stale, { ...actions, write: async value => { const result = await actions.write(value); expect(await apply('Concurrent source device change', [{ kind: 'device.update', deviceId: sourceDevice.id, changes: { bypassed: true }, expectedRevision: current().devices[sourceDevice.id].revision }])).toMatchObject({ status: 'committed' }); return result; } })).toEqual({ status: 'copied', reason: 'rejected' });
+    expect(current().automationLanes[source.id]).toEqual(beforeStale); expect(parseAutomationClipboard(text)).toEqual(payload);
+  });
+
+  it('imports a large MIDI through authenticated tools and rejects an over-budget file without blocking the next file', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Large MIDI importer' });
+    const project = projects.getActiveProject()!; const acceptedCount = 130_000;
+    const createFile = async (name: string, count: number) => {
+      const events: MidiData['tracks'][number] = Array.from({ length: count }, () => ({ deltaTime: 1, type: 'controller', channel: 3, controllerType: 11, value: 64 }));
+      events.push({ deltaTime: 0, type: 'endOfTrack' });
+      const path = join(root, name); await writeFile(path, Uint8Array.from(writeMidi({ header: { format: 0, numTracks: 1, ticksPerBeat: 480 }, tracks: [events] }))); return path;
+    };
+    const rejected = await createFile('over-budget.mid', MAX_MIDI_IMPORT_EVENTS); const accepted = await createFile('large.mid', acceptedCount);
+    const now = Date.now(); await authority.install({ version: 1, id: 'large-midi-import', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60_000).toISOString(), maxRuntimeMinutes: 5, readRoots: [root], writeRoots: [], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false });
+    const result = await call('media_manage', { action: 'import', projectId: project.id, paths: [rejected, accepted] });
+    expect(result.imported).toHaveLength(1); expect(result.warnings).toEqual([expect.stringMatching(/over-budget.mid: MIDI import exceeds the 200,000 source event limit/)]);
+    const current = projects.getActiveProject()!; expect(current.revision).toBe(project.revision + 1);
+    expect(Object.values(current.assets).map(asset => asset.name)).toEqual(['large.mid']);
+    const clips = Object.values(current.clips).filter(clip => clip.kind === 'midi'); expect(clips).toHaveLength(1);
+    expect(clips[0].controlOrder).toHaveLength(acceptedCount); expect(clips[0].durationTicks).toBe(acceptedCount * 2 + 1);
+  }, 60_000);
+
+  it('exports and reimports ordered MIDI controllers through authenticated tools', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'MIDI interchange composer' });
+    const project = (await call('project_observe', {})).project as AIMuseProject;
+    const sequence = [[101, 0], [100, 0], [6, 2], [38, 0], [101, 127], [100, 127], [127, 0]];
+    const clip = makeMidiClip(project.trackOrder[0], 0);
+    const controls = sequence.map(([controller, value]) => ({ ...entityBase('cc'), tick: 0, controller, value: value / 127, channel: 2 }));
+    clip.controls = Object.fromEntries([...controls].reverse().map(event => [event.id, event])); clip.controlOrder = controls.map(event => event.id);
+    const note = { ...makeNote(0, 60, 240, 0.8), channel: 2 }; clip.notes = { [note.id]: note }; clip.noteOrder = [note.id];
+    expect(await call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Add interchange phrase', operations: [{ kind: 'clip.add', clip }] })).toMatchObject({ status: 'committed' });
+    const now = Date.now(); await authority.install({ version: 1, id: 'midi-interchange', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60_000).toISOString(), maxRuntimeMinutes: 5, readRoots: [root], writeRoots: [root], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false });
+    const exportFile = async (destination: string, trackIds?: string[]) => {
+      const started = await call('export_manage', { projectId: project.id, kind: 'midi', destination, trackIds });
+      expect(await call('job_manage', { action: 'wait', jobId: started.jobId, timeoutMs: 5000 })).toMatchObject({ status: 'completed' });
+      return parseMidi(await readFile(destination));
+    };
+    const path = join(root, 'ordered.mid'); const first = await exportFile(path);
+    const exported = first.tracks.flat().filter(event => event.type === 'controller');
+    expect(exported.map(event => [event.controllerType, event.value])).toEqual(sequence);
+    const channelEvents = first.tracks.flat().filter(event => 'channel' in event && event.type !== 'programChange');
+    expect(channelEvents[0].type).toBe('controller'); expect(channelEvents[sequence.length].type).toBe('noteOn');
+    expect((await call('media_manage', { action: 'import', projectId: project.id, paths: [path] })).warnings).toEqual([]);
+    const observed = (await call('project_observe', {})).project as AIMuseProject;
+    const imported = Object.values(observed.clips).find(value => value.kind === 'midi' && value.id !== clip.id) as MidiClip;
+    expect(imported.controlOrder.map(id => [imported.controls[id].controller, Math.round(imported.controls[id].value * 127)])).toEqual(sequence);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' });
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' });
+    const second = await exportFile(join(root, 'roundtrip.mid'), [imported.trackId]);
+    expect(second.tracks.flat().filter(event => event.type === 'controller').map(event => [event.controllerType, event.value])).toEqual(sequence);
+  });
+
+  it('transfers MIDI event phrases through public edits with audible channel/tie order, locks and atomic history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'MIDI phrase composer' }); const project = (await call('project_observe', {})).project as AIMuseProject;
+    const source = makeMidiClip(project.trackOrder[0], 0); source.durationTicks = 1920;
+    const events = [0.25, 1, 0.5].map((value, i) => ({ ...entityBase('control'), tick: 0, value, channel: i === 1 ? 1 : 0, controller: 11 })); source.controls = Object.fromEntries(events.map(event => [event.id, event])); source.controlOrder = events.map(event => event.id);
+    const target = makeMidiClip(project.trackOrder[0], 0); target.durationTicks = 1920; const note = makeNote(0, 69, 1920, 0.8); target.notes = { [note.id]: note }; target.noteOrder = [note.id];
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    expect(await apply('Add event phrase clips', [source, target].map(clip => ({ kind: 'clip.add', clip })))).toMatchObject({ status: 'committed' });
+    const current = () => projects.getActiveProject()!; const currentClip = (id: string) => current().clips[id] as MidiClip;
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    const baseline = await measure(); expect(baseline.tracks[target.trackId].rmsL).toBeGreaterThan(0);
+    const phrase = parseMidiEventClipboard(serializeMidiEventClipboard(captureMidiEventPhrase(currentClip(source.id), 'control', [...source.controlOrder].reverse())));
+    const insertion = insertMidiEventPhrase(currentClip(target.id), phrase, 'control', '0'); const before = structuredClone(currentClip(target.id));
+    const lock = projects.acquireLock({ projectId: project.id, entityIds: [target.id] }); expect(lock.acquired).toBe(true);
+    try { expect(await apply('Paste locked event phrase', insertion.operations)).toMatchObject({ status: 'locked' }); expect(currentClip(target.id)).toEqual(before); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply('Paste event phrase', insertion.operations)).toMatchObject({ status: 'committed' }); expect(currentClip(target.id).controlOrder).toEqual(insertion.ids); expect((await measure()).tracks[target.trackId].rmsL / baseline.tracks[target.trackId].rmsL).toBeCloseTo(0.5, 6);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(currentClip(target.id).controlOrder).toEqual([]); expect((await measure()).tracks[target.trackId]).toEqual(baseline.tracks[target.trackId]);
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(currentClip(target.id).controlOrder).toEqual(insertion.ids);
+    const plan = prepareMidiEventCut(current(), currentClip(target.id), 'control', insertion.ids); let copied = '';
+    const actions = { write: async (value: unknown) => { copied = serializeMidiEventClipboard(value); return { ok: true as const }; }, mayDelete: () => true, apply: async (edit: ProjectTransaction) => (await apply(edit.label, edit.operations)).status === 'committed' };
+    const cutLock = projects.acquireLock({ projectId: project.id, entityIds: [target.id] }); expect(cutLock.acquired).toBe(true);
+    try { expect(await performMidiEventCut(plan, actions)).toEqual({ status: 'copied', reason: 'rejected' }); expect(currentClip(target.id).controlOrder).toEqual(insertion.ids); } finally { projects.releaseLock(cutLock.lockId!); }
+    expect(parseMidiEventClipboard(copied)).toEqual(phrase); expect(await performMidiEventCut(plan, actions)).toEqual({ status: 'cut' }); expect(currentClip(target.id).controlOrder).toEqual([]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(currentClip(target.id).controlOrder).toEqual(insertion.ids); expect((await measure()).tracks[target.trackId].rmsL / baseline.tracks[target.trackId].rmsL).toBeCloseTo(0.5, 6);
+    const prior = (await measure()).tracks[target.trackId];
+    expect(await apply('Remove earlier simultaneous controller', [{ kind: 'midi.control.delete', clipId: target.id, eventId: insertion.ids[0], expectedRevision: currentClip(target.id).revision }])).toMatchObject({ status: 'committed' });
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' });
+    expect(currentClip(target.id).controlOrder).toEqual(insertion.ids);
+    expect(Object.keys(currentClip(target.id).controls)).not.toEqual(insertion.ids);
+    expect((await measure()).tracks[target.trackId]).toEqual(prior);
+    const transformSource = captureMidiEventTransform(currentClip(target.id), 'control', insertion.ids);
+    const transformed = transformMidiEvents(transformSource, { startTick: '0', timeScale: '1', valueScale: '0.5', valueCenter: '0' });
+    const transformLock = projects.acquireLock({ projectId: project.id, entityIds: [target.id] }); expect(transformLock.acquired).toBe(true);
+    try { expect(await apply('Transform locked MIDI events', transformed.operations)).toMatchObject({ status: 'locked' }); expect(currentClip(target.id).revision).toBe(transformSource.revision); } finally { projects.releaseLock(transformLock.lockId!); }
+    expect(await apply('Transform MIDI events', transformed.operations)).toMatchObject({ status: 'committed' });
+    expect(currentClip(target.id).controlOrder).toEqual(insertion.ids); expect((await measure()).tracks[target.trackId].rmsL / prior.rmsL).toBeCloseTo(0.5, 6);
+    expect(await apply('Stale MIDI event transform', transformed.operations)).toMatchObject({ status: 'conflict' });
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[target.trackId]).toEqual(prior);
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[target.trackId].rmsL / prior.rmsL).toBeCloseTo(0.5, 6);
+    const moveSource = currentClip(target.id); const positions = moveMidiEvents(insertion.ids.map(id => moveSource.controls[id]), 'control', 0, 0.25); const movement = midiEventsMove(moveSource, 'control', positions);
+    const moveLock = projects.acquireLock({ projectId: project.id, entityIds: [target.id] }); expect(moveLock.acquired).toBe(true);
+    try { expect(await apply('Move locked MIDI group', movement)).toMatchObject({ status: 'locked' }); expect(currentClip(target.id)).toEqual(moveSource); } finally { projects.releaseLock(moveLock.lockId!); }
+    expect(await apply('Move MIDI group', movement)).toMatchObject({ status: 'committed' }); expect(currentClip(target.id).controlOrder).toEqual(insertion.ids); expect((await measure()).tracks[target.trackId]).toEqual(prior);
+    expect(await apply('Stale MIDI group move', movement)).toMatchObject({ status: 'conflict' });
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[target.trackId].rmsL / prior.rmsL).toBeCloseTo(0.5, 6);
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[target.trackId]).toEqual(prior);
+  });
+
+  it('authors audible EQ automation through authenticated tools with parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'EQ automation composer' });
+    const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { eq: string };
+    expect(capabilities.eq).toContain('lowGain/midGain/highGain'); expect(capabilities.eq).toContain('expectedDeviceRevision');
+    const device = { ...entityBase('device'), trackId: track.id, name: 'EQ', format: 'builtin', builtinKind: 'eq', bypassed: false, degraded: false, latencySamples: 0, parameters: { midGain: { id: 'midGain', name: 'Mid', value: -12, defaultValue: 0, min: -18, max: 18, unit: 'dB', automatable: true } } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'EQ test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add static EQ phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' });
+    const baseline = await measure(); const point = { ...entityBase('point'), tick: 0, value: 1 / 6, curve: 'hold' };
+    const lane = { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId: 'midGain' }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true };
+    expect(await apply('Automate EQ', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'midGain', value: 0, expectedRevision: 0 }, { kind: 'automation.lane.add', lane, expectedDeviceRevision: 1 }])).toMatchObject({ status: 'committed' });
+    const automated = await measure(); expect(automated.tracks[track.id].rmsL).toBeCloseTo(baseline.tracks[track.id].rmsL, 8);
+    const edit = () => apply('Boost EQ point', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...point, value: 5 / 6 }, expectedRevision: 0, expectedDeviceRevision: 1 }]);
+    const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: 'midGain' } }); expect(lock.acquired).toBe(true);
+    try { expect(await edit()).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await edit()).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id].rmsL).toBeGreaterThan(automated.tracks[track.id].rmsL * 1.5);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(automated.tracks[track.id]);
+  });
+
+  it('authors audible Saturator automation with exact dry restoration, parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Saturator automation composer' });
+    const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { saturator: string }; expect(capabilities.saturator).toContain('expectedDeviceRevision');
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Saturator', format: 'builtin', builtinKind: 'saturator', bypassed: false, degraded: false, latencySamples: 0, parameters: { drive: { id: 'drive', name: 'Drive', value: 3, defaultValue: 3, min: 0, max: 36, unit: 'dB', automatable: true }, mix: { id: 'mix', name: 'Mix', value: 0, defaultValue: 1, min: 0, max: 1, automatable: true } } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Saturator test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add dry Saturator phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const lanes = ['drive', 'mix'].map(parameterId => { const point = { ...entityBase('point'), tick: 0, value: parameterId === 'drive' ? 0.5 : 1, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Saturator', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const wet = await measure(); expect(wet.tracks[track.id].rmsL).toBeGreaterThan(baseline.tracks[track.id].rmsL * 1.5);
+    const mix = lanes[1]; const point = mix.points[mix.pointOrder[0]]; const dry = () => apply('Restore dry mix', [{ kind: 'automation.point.upsert', laneId: mix.id, point: { ...point, value: 0 }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: 'mix' } }); expect(lock.acquired).toBe(true);
+    try { expect(await dry()).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await dry()).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(wet.tracks[track.id]);
+  });
+
+  it('authors Limiter automation with measured peak control, parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Limiter automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { limiter: string }; expect(capabilities.limiter).toContain('expectedDeviceRevision'); expect(capabilities.limiter).toContain('One linked gain state persists');
+    const parameter = (id: string, value: number, min: number, max: number) => ({ id, name: id, value, defaultValue: value, min, max, automatable: true });
+    const boost = { ...entityBase('device'), trackId: track.id, name: 'Utility boost', format: 'builtin', builtinKind: 'utility', bypassed: false, degraded: false, latencySamples: 0, parameters: { gain: parameter('gain', 24, -48, 24), width: parameter('width', 1, 0, 2) } };
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Limiter', format: 'builtin', builtinKind: 'limiter', bypassed: false, degraded: false, latencySamples: 0, parameters: { ceiling: parameter('ceiling', -1, -12, 0), release: parameter('release', 0.08, 0.001, 1) } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Limiter test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add limited phrase', [{ kind: 'device.add', device: boost }, { kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure(); expect(baseline.tracks[track.id].peakL).toBeCloseTo(10 ** (-1 / 20), 6);
+    const lanes = ['ceiling', 'release'].map(parameterId => { const point = { ...entityBase('point'), tick: 0, value: parameterId === 'ceiling' ? 0 : 1, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Limiter', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const limited = await measure(); expect(limited.tracks[track.id].peakL).toBeCloseTo(10 ** (-12 / 20), 6); expect(limited.tracks[track.id].rmsL).toBeLessThan(baseline.tracks[track.id].rmsL / 2);
+    const editLane = (lane: typeof lanes[number], value: number) => apply('Edit Limiter automation', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    for (const lane of lanes) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: lane.target.parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(lane, 0.5)).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(lanes[0], 1)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id].peakL).toBeCloseTo(1, 6);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(limited.tracks[track.id]);
+  });
+
+  it('authors Gate automation with measured opening, parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Gate automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { gate: string }; expect(capabilities.gate).toContain('expectedDeviceRevision'); expect(capabilities.gate).toContain('remaining hold and gain persist');
+    const parameter = (id: string, value: number, min: number, max: number) => ({ id, name: id, value, defaultValue: value, min, max, automatable: true });
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Gate', format: 'builtin', builtinKind: 'gate', bypassed: false, degraded: false, latencySamples: 0, parameters: { threshold: parameter('threshold', 0, -80, 0), release: parameter('release', 0.1, 0.001, 2) } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Gated test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add closed Gate phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const closed = await measure(); expect(closed.tracks[track.id].rmsL).toBe(0);
+    const lanes = ['threshold', 'release'].map(parameterId => { const point = { ...entityBase('point'), tick: 0, value: parameterId === 'threshold' ? 0.5 : 1, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Gate', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const opened = await measure(); expect(opened.tracks[track.id].rmsL).toBeGreaterThan(0.01);
+    const editLane = (lane: typeof lanes[number], value: number) => apply('Edit Gate automation', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    for (const lane of lanes) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: lane.target.parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(lane, 0.75)).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(lanes[0], 1)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(closed.tracks[track.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(opened.tracks[track.id]);
+  });
+
+  it('authors Compressor automation with measured attenuation, four parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Compressor automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { compressor: string; routing: string }; expect(capabilities.compressor).toContain('expectedDeviceRevision'); expect(capabilities.compressor).toContain('envelope persists'); for (const kind of ['Compressor', 'Limiter', 'Gate']) expect(capabilities.routing).toContain(kind);
+    const parameter = (id: string, value: number, min: number, max: number) => ({ id, name: id, value, defaultValue: value, min, max, automatable: true });
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Compressor', format: 'builtin', builtinKind: 'compressor', bypassed: false, degraded: false, latencySamples: 0, parameters: { threshold: parameter('threshold', -18, -60, 0), ratio: parameter('ratio', 1, 1, 20), attack: parameter('attack', 0.01, 0.0001, 1), release: parameter('release', 0.12, 0.01, 3) } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Compressed test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add unity-ratio phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const lanes = Object.entries({ threshold: 1 / 3, ratio: 9 / 19, attack: 0, release: 1 }).map(([parameterId, value]) => { const point = { ...entityBase('point'), tick: 0, value, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Compressor', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const compressed = await measure(); expect(compressed.tracks[track.id].rmsL).toBeLessThan(baseline.tracks[track.id].rmsL * 0.2);
+    const editLane = (lane: typeof lanes[number], value: number) => apply('Edit Compressor automation', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    for (const lane of lanes) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: lane.target.parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(lane, 0.5)).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'ratio')!, 0)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(compressed.tracks[track.id]);
+  });
+
+  it('authors Delay automation with measured echoes, three parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Delay automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { delay: string; routing: string }; expect(capabilities.delay).toContain('expectedDeviceRevision'); expect(capabilities.delay).toContain('wet re-entry'); for (const kind of ['Delay', 'Limiter', 'Gate']) expect(capabilities.routing).toContain(kind);
+    const parameter = (id: string, value: number, min: number, max: number) => ({ id, name: id, value, defaultValue: value, min, max, automatable: true });
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Delay', format: 'builtin', builtinKind: 'delay', bypassed: false, degraded: false, latencySamples: 0, parameters: { time: parameter('time', 0.25, 0.001, 2), feedback: parameter('feedback', 0.35, 0, 0.98), mix: parameter('mix', 0, 0, 1) } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Echo test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add dry phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const lanes = Object.entries({ time: 1, feedback: 1, mix: 1 }).map(([parameterId, value]) => { const point = { ...entityBase('point'), tick: 0, value, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Delay', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const delayed = await measure(); expect(baseline.tracks[track.id].rmsL).toBeGreaterThan(0); expect(delayed.tracks[track.id].rmsL).toBe(0);
+    const editLane = (lane: typeof lanes[number], value: number) => apply('Edit Delay automation', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    for (const lane of lanes) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: lane.target.parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(lane, 0.5)).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'time')!, (0.25 - 0.001) / 1.999)).toMatchObject({ status: 'committed' }); const wet = await measure(); expect(wet.tracks[track.id].rmsL).toBeGreaterThan(0);
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'mix')!, 0)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(wet.tracks[track.id]);
+  });
+
+  it('authors Chorus automation with measured modulation, three parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Chorus automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { chorus: string; routing: string }; expect(capabilities.chorus).toContain('expectedDeviceRevision'); expect(capabilities.chorus).toContain('Rate changes preserve phase'); for (const kind of ['Chorus', 'Limiter', 'Gate']) expect(capabilities.routing).toContain(kind);
+    const parameter = (id: string, value: number, min: number, max: number) => ({ id, name: id, value, defaultValue: value, min, max, automatable: true });
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Chorus', format: 'builtin', builtinKind: 'chorus', bypassed: false, degraded: false, latencySamples: 0, parameters: { rate: parameter('rate', 0.8, 0.01, 10), depth: parameter('depth', 0.35, 0, 1), mix: parameter('mix', 0, 0, 1) } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Modulated test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add dry phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const lanes = Object.entries({ rate: (1.5 - 0.01) / 9.99, depth: 1, mix: 0.5 }).map(([parameterId, value]) => { const point = { ...entityBase('point'), tick: 0, value, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Chorus', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const modulated = await measure(); expect(modulated.tracks[track.id].rmsL).toBeGreaterThan(0); expect(modulated.tracks[track.id]).not.toEqual(baseline.tracks[track.id]); expect(modulated.tracks[track.id].rmsL).not.toBe(modulated.tracks[track.id].rmsR);
+    const editLane = (lane: typeof lanes[number], value: number) => apply('Edit Chorus automation', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    for (const lane of lanes) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: lane.target.parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(lane, 0.25), lane.target.parameterId).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'rate')!, (4.25 - 0.01) / 9.99)).toMatchObject({ status: 'committed' }); const faster = await measure(); expect(faster.tracks[track.id]).not.toEqual(modulated.tracks[track.id]);
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'depth')!, 0)).toMatchObject({ status: 'committed' }); const fixed = await measure(); expect(fixed.tracks[track.id]).not.toEqual(faster.tracks[track.id]);
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'mix')!, 0)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(fixed.tracks[track.id]);
+  });
+
+  it('authors Reverb automation with measured reflections, three parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'Reverb automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { reverb: string; routing: string }; expect(capabilities.reverb).toContain('expectedDeviceRevision'); expect(capabilities.reverb).toContain('prime-sample'); for (const kind of ['Reverb', 'Limiter', 'Gate']) expect(capabilities.routing).toContain(kind);
+    const parameter = (id: string, value: number, min: number, max: number) => ({ id, name: id, value, defaultValue: value, min, max, automatable: true });
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Reverb', format: 'builtin', builtinKind: 'reverb', bypassed: false, degraded: false, latencySamples: 0, parameters: { size: parameter('size', 0.55, 0, 1), decay: parameter('decay', 2.2, 0.1, 20), mix: parameter('mix', 0, 0, 1) } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Reverb test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add dry phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const lanes = Object.entries({ size: 0, decay: 1, mix: 0.5 }).map(([parameterId, value]) => { const point = { ...entityBase('point'), tick: 0, value, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Reverb', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const reverberant = await measure(); expect(reverberant.tracks[track.id].rmsL).toBeGreaterThan(0); expect(reverberant.tracks[track.id]).not.toEqual(baseline.tracks[track.id]); expect(reverberant.tracks[track.id].rmsL).not.toBe(reverberant.tracks[track.id].rmsR);
+    const editLane = (lane: typeof lanes[number], value: number) => apply('Edit Reverb automation', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    for (const lane of lanes) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: lane.target.parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(lane, 0.25), lane.target.parameterId).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'size')!, 1)).toMatchObject({ status: 'committed' }); const larger = await measure(); expect(larger.tracks[track.id]).not.toEqual(reverberant.tracks[track.id]);
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'decay')!, 0)).toMatchObject({ status: 'committed' }); const short = await measure(); expect(short.tracks[track.id]).not.toEqual(larger.tracks[track.id]);
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'mix')!, 0)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(short.tracks[track.id]);
+  });
+
+  it('authors legacy SoundFont gain automation with measured attenuation, locks, persistence and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true);
+      return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await call('session_manage', { action: 'join', name: 'SoundFont automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { soundfont: string; routing: string }; expect(capabilities.soundfont).toContain('expectedDeviceRevision'); expect(capabilities.soundfont).toContain('0 dB'); expect(capabilities.routing).toContain('SoundFont gain');
+    const device = { ...entityBase('device'), trackId: track.id, name: 'SoundFont', format: 'builtin', builtinKind: 'soundfont', bypassed: false, degraded: false, latencySamples: 0, parameters: {}, soundfont: { source: 'generaluser-gs-2.0.3', bank: 0, program: 0 } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 1920, pitch: 60, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'SoundFont test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations });
+    const observe = async () => (await call('project_observe', {})).project as AIMuseProject;
+    const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add SoundFont phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure(); expect(baseline.tracks[track.id].rmsL).toBeGreaterThan(0.001);
+    const point = { ...entityBase('point'), tick: 0, value: 0.6, curve: 'hold' }; const lane = { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId: 'gain' }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: false };
+    expect(await apply('Automate SoundFont', [{ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 }])).toMatchObject({ status: 'committed' }); const quiet = await measure(); expect(quiet.tracks[track.id].rmsL / baseline.tracks[track.id].rmsL).toBeCloseTo(10 ** (-12 / 20), 6); expect((await observe()).devices[device.id]).toMatchObject({ revision: 0, parameters: {} }); expect(Object.keys((await observe()).devices[device.id].parameters)).toEqual([]);
+    const editPoint = () => apply('Edit SoundFont curve', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...point, value: 0.8 }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: 'gain' } }); expect(lock.acquired).toBe(true);
+    try { expect(await editPoint()).toMatchObject({ status: 'locked' }); expect(await apply('Locked static gain', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'gain', value: -6, expectedRevision: 0 }])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await editPoint()).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(quiet.tracks[track.id]);
+    expect(await apply('Materialize SoundFont gain', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'gain', value: -6, expectedRevision: 0 }])).toMatchObject({ status: 'committed' }); expect((await observe()).devices[device.id]).toMatchObject({ revision: 1, parameters: { gain: { value: -6, min: -48, max: 12, automatable: true } } }); expect((await measure()).tracks[track.id]).toEqual(quiet.tracks[track.id]);
+    const now = Date.now(); await authority.install({ version: 1, id: 'soundfont-save', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60_000).toISOString(), maxRuntimeMinutes: 5, readRoots: [], writeRoots: [root], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false });
+    const saved = await call('project_manage', { action: 'save', projectId: project.id, path: join(root, 'soundfont-automation') }); const persisted = JSON.parse(await readFile(join(String(saved.projectPath), 'project.json'), 'utf8')) as AIMuseProject;
+    expect(persisted.devices[device.id].parameters.gain.value).toBe(-6); expect(persisted.automationLanes[lane.id].points[point.id].value).toBe(0.6);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect(Object.keys((await observe()).devices[device.id].parameters)).toEqual([]); expect((await measure()).tracks[track.id]).toEqual(quiet.tracks[track.id]);
+  });
+
+  it('authors Sampler automation with audible envelopes, three parameter locks and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Sampler automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { sampler: string; routing: string }; expect(capabilities.sampler).toContain('expectedDeviceRevision'); expect(capabilities.sampler).toContain('progress'); expect(capabilities.routing).toContain('Sampler gain/attack/release');
+    const bytes = encodeFloat32Wav([new Float32Array(128).fill(0.5)], 48000); const path = join(root, 'sampler.wav'); await writeFile(path, bytes); const now = Date.now(); await authority.install({ version: 1, id: 'sampler-import', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60_000).toISOString(), maxRuntimeMinutes: 5, readRoots: [root], writeRoots: [], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false }); const imported = await call('media_manage', { action: 'import', projectId: project.id, paths: [path] }); expect(imported.warnings).toEqual([]); const asset = (imported.imported as Array<{ asset: MediaAsset }>)[0].asset;
+    const device = { ...entityBase('device'), trackId: track.id, name: 'Sampler', format: 'builtin', builtinKind: 'sampler', bypassed: false, degraded: false, latencySamples: 0, parameters: {}, sampler: { assetId: asset.id, rootNote: 60, loopEnabled: true } };
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 480, pitch: 60, velocity: 1, releaseVelocity: 0.5, channel: 0, probability: 1 }; const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Sampler test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations }); const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    const added = await apply('Add Sampler phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }]); expect(added, JSON.stringify(added)).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const lanes = Object.entries({ gain: 0.6, attack: 0.001, release: 0.02 }).map(([parameterId, value]) => { const point = { ...entityBase('point'), tick: 0, value, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: true }; });
+    expect(await apply('Automate Sampler', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const quiet = await measure(); expect(quiet.tracks[track.id].rmsL / baseline.tracks[track.id].rmsL).toBeCloseTo(10 ** (-12 / 20), 6);
+    const editLane = (lane: typeof lanes[number], value: number) => apply('Edit Sampler envelope', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision: 0 }]);
+    for (const lane of lanes) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: lane.target.parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(lane, 0.25), lane.target.parameterId).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'attack')!, 0.2)).toMatchObject({ status: 'committed' }); const slowAttack = await measure(); expect(slowAttack.tracks[track.id].peakL).toBeCloseTo(quiet.tracks[track.id].peakL / 4, 6);
+    expect(await editLane(lanes.find(lane => lane.target.parameterId === 'release')!, 0.1)).toMatchObject({ status: 'committed' }); const longRelease = await measure(); expect(longRelease.tracks[track.id].rmsL).toBeGreaterThan(slowAttack.tracks[track.id].rmsL * 1.5);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(slowAttack.tracks[track.id]); const observed = (await call('project_observe', {})).project as AIMuseProject; expect(observed.devices[device.id].revision).toBe(0); expect(observed.devices[device.id].parameters).toEqual({});
+  });
+
+  it('authors Drum Rack gain automation with retained pads, public imports, locks and undo', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Drum automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]]; const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { drumRack: string; routing: string }; expect(capabilities.drumRack).toContain('expectedDeviceRevision'); expect(capabilities.drumRack).toContain('pad gain'); expect(capabilities.routing).toContain('Drum Rack gain');
+    const paths = [join(root, 'kick.wav'), join(root, 'snare.wav')]; for (const [index, path] of paths.entries()) await writeFile(path, encodeFloat32Wav([new Float32Array(19200).fill(index ? 0.2 : 0.1)], 48000)); const now = Date.now(); await authority.install({ version: 1, id: 'drum-import', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60_000).toISOString(), maxRuntimeMinutes: 5, readRoots: [root], writeRoots: [], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false }); const imported = await call('media_manage', { action: 'import', projectId: project.id, paths }); expect(imported.warnings).toEqual([]); const assets = (imported.imported as Array<{ asset: MediaAsset }>).map(value => value.asset);
+    const pads = assets.map((asset, index) => ({ note: index ? 38 : 36, assetId: asset.id, gainDb: index ? -12 : 6 })); const device = { ...entityBase('device'), trackId: track.id, name: 'Drum Rack', format: 'builtin', builtinKind: 'drum-rack', bypassed: false, degraded: false, latencySamples: 0, parameters: {}, drumRack: { pads } };
+    const notes = pads.map((pad, index) => ({ ...entityBase('note'), startTick: index * 960, durationTicks: 1, pitch: pad.note, velocity: 1, releaseVelocity: 0.5, channel: 0, probability: 1 })); const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Drum test phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: Object.fromEntries(notes.map(note => [note.id, note])), noteOrder: notes.map(note => note.id), controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations }); const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add drum phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure(); expect(baseline.tracks[track.id].rmsL).toBeGreaterThan(0.05);
+    const point = { ...entityBase('point'), tick: 0, value: 0.6, curve: 'hold' }; const lane = { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId: 'gain' }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: false }; expect(await apply('Automate rack gain', [{ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 }])).toMatchObject({ status: 'committed' }); const quiet = await measure(); expect(quiet.tracks[track.id].rmsL / baseline.tracks[track.id].rmsL).toBeCloseTo(10 ** (-12 / 20), 6); expect((await observe()).devices[device.id]).toMatchObject({ revision: 0, drumRack: { pads } }); expect((await observe()).devices[device.id].parameters).toEqual({});
+    const editPoint = () => apply('Raise rack curve', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...point, value: 0.8 }, expectedRevision: 0, expectedDeviceRevision: 0 }]); const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: 'gain' } }); expect(lock.acquired).toBe(true);
+    try { expect(await editPoint()).toMatchObject({ status: 'locked' }); expect(await apply('Locked static rack gain', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'gain', value: -6, expectedRevision: 0 }])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await editPoint()).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(quiet.tracks[track.id]);
+    expect(await apply('Set static rack gain', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'gain', value: -6, expectedRevision: 0 }])).toMatchObject({ status: 'committed' }); expect((await observe()).devices[device.id]).toMatchObject({ revision: 1, parameters: { gain: { value: -6 } }, drumRack: { pads } }); expect((await measure()).tracks[track.id]).toEqual(quiet.tracks[track.id]); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).devices[device.id].parameters).toEqual({});
+  });
+
+  it('authors Muse Synth filter automation with audible control, parameter locks, revision guards and undo', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Synth automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]]; const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { synth: string; routing: string }; expect(capabilities.synth).toContain('expectedDeviceRevision'); expect(capabilities.routing).toContain('Muse Synth cutoff/resonance');
+    const device = makeBuiltinDevice(track.id, 'subtractive-synth'); const note = { ...entityBase('note'), startTick: 0, durationTicks: 3840, pitch: 69, velocity: 0.5, releaseVelocity: 0.5, channel: 0, probability: 1 }; const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Synth filter phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations }); const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add synth phrase', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure(); expect(baseline.tracks[track.id].rmsL).toBeGreaterThan(0.03);
+    const lanes = ['cutoff', 'resonance'].map(parameterId => { const point = { ...entityBase('point'), tick: 0, value: 0, curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: false }; });
+    expect(await apply('Automate synth filter', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: 0 })))).toMatchObject({ status: 'committed' }); const quiet = await measure(); expect(quiet.tracks[track.id].rmsL).toBeLessThan(baseline.tracks[track.id].rmsL * 0.01); expect((await observe()).devices[device.id]).toEqual({ ...device, createdBy: expect.any(String), updatedBy: expect.any(String), createdAt: expect.any(String), updatedAt: expect.any(String) });
+    const editLane = (index: number, value: number, expectedDeviceRevision = 0) => { const lane = lanes[index]; return apply('Edit synth filter curve', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value }, expectedRevision: 0, expectedDeviceRevision }]); };
+    for (const [index, parameterId] of ['cutoff', 'resonance'].entries()) { const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId } }); expect(lock.acquired).toBe(true); try { expect(await editLane(index, 0.5)).toMatchObject({ status: 'locked' }); expect(await apply('Locked static filter', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId, value: parameterId === 'cutoff' ? 440 : 0.8, expectedRevision: 0 }])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await editLane(0, 420 / 19980)).toMatchObject({ status: 'committed' }); const damped = await measure(); expect(damped.tracks[track.id].rmsL).toBeGreaterThan(quiet.tracks[track.id].rmsL * 100); expect(await editLane(1, 1)).toMatchObject({ status: 'committed' }); const resonant = await measure(); expect(resonant.tracks[track.id].rmsL).toBeGreaterThan(damped.tracks[track.id].rmsL * 15);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(damped.tracks[track.id]);
+    expect(await apply('Change static synth cutoff', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'cutoff', value: 1000, expectedRevision: 0 }])).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(damped.tracks[track.id]);
+    const observed = await observe(); const resonanceLane = observed.automationLanes[lanes[1].id]; const stale = await apply('Stale synth context', [{ kind: 'automation.point.upsert', laneId: resonanceLane.id, point: { ...resonanceLane.points[resonanceLane.pointOrder[0]], value: 0.5 }, expectedRevision: resonanceLane.revision, expectedDeviceRevision: 0 }]); expect(stale).toMatchObject({ status: 'conflict' }); expect((await observe()).devices[device.id].parameters.cutoff.value).toBe(1000);
+    const before = await observe(); const now = Date.now(); await authority.install({ version: 1, id: 'synth-save', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60000).toISOString(), maxRuntimeMinutes: 5, readRoots: [], writeRoots: [root], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false }); const saved = await call('project_manage', { action: 'save', projectId: project.id, path: join(root, 'Synth automation') }); const stored = JSON.parse(await readFile(join(saved.projectPath as string, 'project.json'), 'utf8')) as AIMuseProject; expect(stored.devices[device.id].parameters).toEqual(before.devices[device.id].parameters); expect(stored.automationLanes).toEqual(before.automationLanes);
+  });
+
+  it('authors Muse Synth ADSR automation with explicit legacy opt-in, locks, measurements and undo', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Envelope automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]]; expect(JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'device.parameter.set' }))).toContain('enableAutomation'); const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { synth: string }; expect(capabilities.synth).toContain('ADSR'); expect(capabilities.synth).toContain('enableAutomation');
+    const device = makeBuiltinDevice(track.id, 'subtractive-synth'); device.parameters.attack.value = 0; device.parameters.decay.automatable = false; device.parameters.sustain.automatable = false; const note = { ...entityBase('note'), startTick: 0, durationTicks: 960, pitch: 69, velocity: 0.5, releaseVelocity: 0.5, channel: 0, probability: 1 }; const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Synth ADSR phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations }); const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add legacy synth', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const enable = () => apply('Enable legacy ADSR automation', ['decay', 'sustain'].map((parameterId, index) => ({ kind: 'device.parameter.set', deviceId: device.id, parameterId, value: device.parameters[parameterId].value, enableAutomation: true, expectedRevision: index })));
+    const optInLock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: 'sustain' } }); try { expect(await enable()).toMatchObject({ status: 'locked' }); expect((await observe()).devices[device.id].parameters.decay.automatable).toBe(false); } finally { projects.releaseLock(optInLock.lockId!); }
+    expect(await enable()).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).devices[device.id].parameters.sustain.automatable).toBe(false); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); const deviceRevision = (await observe()).devices[device.id].revision;
+    const lanes = ['attack', 'decay', 'sustain', 'release'].map((parameterId, index) => { const point = { ...entityBase('point'), tick: 0, value: [0, 0, 0.25, 0.04][index], curve: 'hold' }; return { ...entityBase('lane'), trackId: track.id, target: { kind: 'device', deviceId: device.id, parameterId }, points: { [point.id]: point }, pointOrder: [point.id], armed: false, visible: false }; }); expect(await apply('Automate ADSR', lanes.map(lane => ({ kind: 'automation.lane.add', lane, expectedDeviceRevision: deviceRevision })))).toMatchObject({ status: 'committed' }); const quiet = await measure(); expect(quiet.tracks[track.id].rmsL / baseline.tracks[track.id].rmsL).toBeCloseTo(0.25, 6);
+    const edit = (index: number) => { const lane = lanes[index]; return apply('Edit envelope curve', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value: 0.5 }, expectedRevision: 0, expectedDeviceRevision: deviceRevision }]); };
+    for (const [index, lane] of lanes.entries()) { const parameterId = lane.target.parameterId; const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId } }); try { expect(await edit(index)).toMatchObject({ status: 'locked' }); expect(await apply('Locked static envelope', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId, value: 0.3, enableAutomation: true, expectedRevision: deviceRevision }])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); } }
+    expect(await edit(2)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id].rmsL / quiet.tracks[track.id].rmsL).toBeCloseTo(2, 6); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(quiet.tracks[track.id]);
+    expect(await edit(3)).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id].rmsL).toBeGreaterThan(quiet.tracks[track.id].rmsL * 1.1); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(quiet.tracks[track.id]);
+    const before = await observe(); const now = Date.now(); await authority.install({ version: 1, id: 'adsr-save', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60000).toISOString(), maxRuntimeMinutes: 5, readRoots: [], writeRoots: [root], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false }); const saved = await call('project_manage', { action: 'save', projectId: project.id, path: join(root, 'ADSR automation') }); const stored = JSON.parse(await readFile(join(saved.projectPath as string, 'project.json'), 'utf8')) as AIMuseProject; expect(stored.devices[device.id].parameters).toEqual(before.devices[device.id].parameters); expect(stored.automationLanes).toEqual(before.automationLanes);
+  });
+
+  it('authors Muse Synth waveform automation with legacy opt-in, locks, audible measurements and guarded undo', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Shape automation composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const track = project.tracks[project.trackOrder[0]];
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { synth: string }; expect(capabilities.synth).toContain('nearest legal integer shape'); expect(capabilities.synth).toContain('Enable waveform automation'); expect(JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'device.parameter.set' }))).toContain('enableAutomation');
+    const device = makeBuiltinDevice(track.id, 'subtractive-synth'); device.parameters.waveform.automatable = false; device.parameters.attack.value = 0;
+    const note = { ...entityBase('note'), startTick: 0, durationTicks: 1920, pitch: 69, velocity: 0.5, releaseVelocity: 0.5, channel: 0, probability: 1 }; const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', name: 'Shape phrase', trackId: track.id, color: track.color, startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations }); const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add old synth', [{ kind: 'device.add', device }, { kind: 'clip.add', clip }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const enable = () => apply('Enable waveform automation', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'waveform', value: 0, enableAutomation: true, expectedRevision: 0 }]);
+    const optInLock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: 'waveform' } }); try { expect(await enable()).toMatchObject({ status: 'locked' }); expect((await observe()).devices[device.id].parameters.waveform.automatable).toBe(false); } finally { projects.releaseLock(optInLock.lockId!); }
+    expect(await enable()).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(baseline.tracks[track.id]); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).devices[device.id].parameters.waveform.automatable).toBe(false); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' });
+    const observed = await observe(); const revision = observed.devices[device.id].revision; const lane = makeDeviceAutomation(observed, track.id, { kind: 'device', deviceId: device.id, parameterId: 'waveform' }); lane.points[lane.pointOrder[0]].value = 1;
+    expect(await apply('Automate square', [{ kind: 'automation.lane.add', lane, expectedDeviceRevision: revision }])).toMatchObject({ status: 'committed' }); const square = await measure(); expect(square.tracks[track.id].rmsL).toBeGreaterThan(baseline.tracks[track.id].rmsL * 1.1);
+    const edit = () => apply('Automate saw', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value: 0.5 }, expectedRevision: 0, expectedDeviceRevision: revision }]);
+    const lock = projects.acquireLock({ projectId: project.id, parameter: { deviceId: device.id, parameterId: 'waveform' } }); try { expect(await edit()).toMatchObject({ status: 'locked' }); expect(await apply('Locked shape', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'waveform', value: 1, enableAutomation: true, expectedRevision: revision }])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await edit()).toMatchObject({ status: 'committed' }); const saw = await measure(); expect(saw.tracks[track.id].rmsL).toBeLessThan(square.tracks[track.id].rmsL * 0.8); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[track.id]).toEqual(square.tracks[track.id]);
+    expect(await apply('Peer static shape', [{ kind: 'device.parameter.set', deviceId: device.id, parameterId: 'waveform', value: 1, expectedRevision: revision }])).toMatchObject({ status: 'committed' }); expect(await apply('Stale waveform lane', [{ kind: 'automation.point.upsert', laneId: lane.id, point: { ...lane.points[lane.pointOrder[0]], value: 0 }, expectedDeviceRevision: revision }])).toMatchObject({ status: 'conflict' }); expect((await measure()).tracks[track.id]).toEqual(square.tracks[track.id]);
+    const before = await observe(); const now = Date.now(); await authority.install({ version: 1, id: 'waveform-save', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60000).toISOString(), maxRuntimeMinutes: 5, readRoots: [], writeRoots: [root], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false }); const saved = await call('project_manage', { action: 'save', projectId: project.id, path: join(root, 'Shape automation') }); const stored = JSON.parse(await readFile(join(saved.projectPath as string, 'project.json'), 'utf8')) as AIMuseProject; expect(stored.devices[device.id].parameters).toEqual(before.devices[device.id].parameters); expect(stored.automationLanes).toEqual(before.automationLanes);
+  });
+
+  it('guards device chain additions and moves through schema discovery, destination locks and history', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; }; await call('session_manage', { action: 'join', name: 'Device chain guard' });
+    const project = (await call('project_observe', {})).project as AIMuseProject; const trackId = project.trackOrder[0]; const a = makeBuiltinDevice(trackId, 'utility'); const b = makeBuiltinDevice(trackId, 'eq'); const c = makeBuiltinDevice(trackId, 'delay'); const proposed = makeBuiltinDevice(trackId, 'reverb');
+    const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Device order guard', operations });
+    for (const operationKind of ['device.add', 'device.move']) expect(JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind }))).toContain('expectedDestinationOrder');
+    expect(await apply([a, b, c].map(device => ({ kind: 'device.add', device })))).toMatchObject({ status: 'committed' }); const captured = [...(await observe()).tracks[trackId].deviceIds]; expect(await apply([{ kind: 'device.move', deviceId: c.id, trackId, index: 0, expectedRevision: 0 }])).toMatchObject({ status: 'committed' }); const before = await observe(); expect(before.devices[b.id].revision).toBe(0);
+    const add = { kind: 'device.add', device: proposed, index: 1, expectedDestinationOrder: captured }; const move = { kind: 'device.move', deviceId: b.id, trackId, index: 0, expectedDestinationOrder: captured };
+    for (const operation of [add, move]) { expect(await apply([operation])).toMatchObject({ status: 'conflict', conflict: { retryable: true } }); const held = projects.acquireLock({ projectId: project.id, entityIds: [trackId] }); expect(held.acquired).toBe(true); try { expect(await apply([operation])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(held.lockId!); } }
+    expect((await observe()).devices).toEqual(before.devices); expect(await apply([{ ...add, expectedDestinationOrder: before.tracks[trackId].deviceIds }])).toMatchObject({ status: 'committed' }); const added = await observe(); expect(added.tracks[trackId].deviceIds).toEqual([c.id, proposed.id, a.id, b.id]); expect(added.tracks[trackId].revision).toBe(before.tracks[trackId].revision);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).devices[proposed.id]).toBeUndefined(); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' });
+    const current = await observe(); expect(await apply([{ ...move, expectedRevision: current.devices[b.id].revision, expectedDestinationOrder: current.tracks[trackId].deviceIds }])).toMatchObject({ status: 'committed' }); expect((await observe()).tracks[trackId].deviceIds).toEqual([b.id, c.id, proposed.id, a.id]); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).tracks[trackId].deviceIds).toEqual(current.tracks[trackId].deviceIds); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).tracks[trackId].deviceIds).toEqual([b.id, c.id, proposed.id, a.id]);
+  });
+
+  it('guards track creation order through authenticated schema discovery, folder locks and compound history', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; }; await call('session_manage', { action: 'join', name: 'Hierarchy creation' }); const project = (await call('project_observe', {})).project as AIMuseProject; const folder = createTrack('folder', 'Band', '#abc'); const peer = createTrack('audio', 'Peer', '#abc'); const track = createTrack('instrument', 'New', '#abc'); const device = makeBuiltinDevice(track.id, 'soundfont'); const clip = makeMidiClip(track.id, 0);
+    const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Creation read guard', operations }); expect(JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'track.add' }))).toContain('expectedDestinationOrder'); expect(await apply([{ kind: 'track.add', track: folder }, { kind: 'track.add', track: peer, parentId: folder.id }])).toMatchObject({ status: 'committed' });
+    const add = { kind: 'track.add', track, parentId: folder.id, expectedDestinationOrder: [] }; const operations = [add, { kind: 'device.add', device }, { kind: 'clip.add', clip }]; const before = await observe(); expect(await apply(operations)).toMatchObject({ status: 'conflict' }); expect((await observe()).tracks).toEqual(before.tracks); const held = projects.acquireLock({ projectId: project.id, entityIds: [folder.id] }); expect(held.acquired).toBe(true); try { expect(await apply(operations)).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(held.lockId!); }
+    expect(await apply([{ ...add, expectedDestinationOrder: [peer.id] }, ...operations.slice(1)])).toMatchObject({ status: 'committed' }); const committed = await observe(); expect(committed.tracks[folder.id]).toMatchObject({ revision: 0, childTrackIds: [peer.id, track.id] }); expect(committed.tracks[track.id]).toMatchObject({ deviceIds: [device.id], clipIds: [clip.id] }); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); const undone = await observe(); expect(undone.tracks[track.id]).toBeUndefined(); expect(undone.devices[device.id]).toBeUndefined(); expect(undone.clips[clip.id]).toBeUndefined(); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).tracks[folder.id].childTrackIds).toEqual([peer.id, track.id]);
+  });
+
+  it('guards track destination order through authenticated operations, folder locks and history', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Hierarchy composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const trackId = project.trackOrder[0]; const folder = createTrack('folder', 'Band', '#abc'); const sibling = createTrack('audio', 'New sibling', '#abc');
+    const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Hierarchy guards', operations });
+    expect(JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'track.move' }))).toContain('expectedDestinationOrder'); expect(await apply([{ kind: 'track.add', track: folder }, { kind: 'track.add', track: sibling, parentId: folder.id }])).toMatchObject({ status: 'committed' });
+    const move = { kind: 'track.move', trackId, parentId: folder.id, index: 1, expectedRevision: 0, expectedDestinationOrder: [] }; const before = await observe(); expect(await apply([move])).toMatchObject({ status: 'conflict' }); expect((await observe()).trackOrder).toEqual(before.trackOrder);
+    const held = projects.acquireLock({ projectId: project.id, entityIds: [folder.id] }); expect(held.acquired).toBe(true); try { expect(await apply([move])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(held.lockId!); }
+    expect(await apply([{ ...move, expectedDestinationOrder: [sibling.id] }])).toMatchObject({ status: 'committed' }); const moved = await observe(); expect(moved.tracks[trackId].parentId).toBe(folder.id); expect(moved.tracks[folder.id]).toMatchObject({ revision: 0, childTrackIds: [sibling.id, trackId] });
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); const undone = await observe(); expect(undone.trackOrder).toEqual(before.trackOrder); expect(undone.tracks[folder.id].childTrackIds).toEqual([sibling.id]);
+    expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).tracks[folder.id].childTrackIds).toEqual([sibling.id, trackId]);
+  });
+
+  it('guards Compressor key source and destination reads through authenticated sidechain operations', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Key controls' }); const project = (await call('project_observe', {})).project as AIMuseProject; const device = makeBuiltinDevice(project.trackOrder[0], 'compressor'); const source = createTrack('audio', 'Key read', '#abc');
+    const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Key read guards', operations });
+    const schema = JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'sidechain.upsert' })); const help = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { compressor: string }; expect(help.compressor).toContain('Inspector key controls'); expect(help.compressor).toContain('expectedSourceTrackRevision'); expect(schema).toContain('expectedSourceTrackRevision'); expect(schema).toContain('expectedDeviceRevision'); expect(JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'sidechain.delete' }))).toContain('expectedDeviceRevision');
+    expect(await apply([{ kind: 'track.add', track: source }, { kind: 'device.add', device }, { kind: 'track.update', trackId: source.id, changes: { pan: 0.5 }, expectedRevision: 0 }])).toMatchObject({ status: 'committed' });
+    const route = { ...entityBase('sidechain'), sourceTrackId: source.id, destinationDeviceId: device.id, busIndex: 0, enabled: true }; const stale = { kind: 'sidechain.upsert', route, expectedDeviceRevision: 0, expectedSourceTrackRevision: 0 };
+    const before = await observe(); expect(await apply([stale])).toMatchObject({ status: 'conflict' }); expect((await observe()).sidechains).toEqual(before.sidechains);
+    const lock = projects.acquireLock({ projectId: project.id, entityIds: [device.id] }); expect(lock.acquired).toBe(true); try { expect(await apply([stale])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply([{ ...stale, expectedSourceTrackRevision: 1 }])).toMatchObject({ status: 'committed' }); const installed = await observe(); expect(installed.devices[device.id].revision).toBe(0); expect(installed.tracks[source.id].revision).toBe(1);
+    expect(await apply([{ kind: 'device.update', deviceId: device.id, changes: { bypassed: true }, expectedRevision: 0 }])).toMatchObject({ status: 'committed' });
+    expect(await apply([{ kind: 'sidechain.delete', routeId: route.id, expectedRevision: 0, expectedDeviceRevision: 0 }])).toMatchObject({ status: 'conflict' }); expect((await observe()).sidechains[route.id]).toEqual(installed.sidechains[route.id]);
+    expect(await apply([{ kind: 'sidechain.delete', routeId: route.id, expectedRevision: 0, expectedDeviceRevision: 1 }])).toMatchObject({ status: 'committed' }); const removed = await observe(); expect(await apply([{ ...stale, expectedRevision: 0, expectedDeviceRevision: 1, expectedSourceTrackRevision: 1 }])).toMatchObject({ status: 'conflict' }); expect((await observe()).sidechains).toEqual(removed.sidechains);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).sidechains[route.id]).toMatchObject({ enabled: true, busIndex: 0 });
+  });
+
+  it('authors rendered Compressor sidechains through authenticated routing with locks, measurements, revisions and history', async () => {
+    const { sessionId } = await initialize(); const call = async (name: string, args: Record<string, unknown>) => { const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId); expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError, JSON.stringify(response.message?.result)).not.toBe(true); return (response.message!.result!.structuredContent as { data: Record<string, unknown> }).data; };
+    await call('session_manage', { action: 'join', name: 'Sidechain composer' }); const project = (await call('project_observe', {})).project as AIMuseProject; const target = project.tracks[project.trackOrder[0]]; const key = createTrack('instrument', 'Key', '#abcdef');
+    const capabilities = (await call('aimuse_help', { topic: 'rendering' })).capabilities as { compressor: string }; expect(capabilities.compressor).toContain('busIndex 0'); expect(capabilities.compressor).toContain('without entering the program mix'); expect(JSON.stringify(await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'sidechain.upsert' }))).toContain('destinationDeviceId');
+    const device = makeBuiltinDevice(target.id, 'compressor'); device.parameters.threshold.value = -42; device.parameters.attack.value = 0.001;
+    const phrase = (trackId: string, velocity: number): MidiClip => { const note = { ...entityBase('note'), startTick: 0, durationTicks: 1920, pitch: 69, velocity, releaseVelocity: 0.5, channel: 0, probability: 1 }; return { ...entityBase('clip'), kind: 'midi', name: 'Sidechain phrase', trackId, color: '#abcdef', startTick: 0, durationTicks: 3840, gainDb: 0, muted: false, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] }; };
+    const apply = (label: string, operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label, operations }); const observe = async () => (await call('project_observe', {})).project as AIMuseProject; const measure = async () => await call('media_manage', { action: 'measure-mix', projectId: project.id }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(await apply('Add compressor and key phrase', [{ kind: 'track.add', track: key }, { kind: 'device.add', device }, { kind: 'clip.add', clip: phrase(target.id, 0.04) }, { kind: 'clip.add', clip: phrase(key.id, 1) }])).toMatchObject({ status: 'committed' }); const baseline = await measure();
+    const route = { ...entityBase('sidechain'), sourceTrackId: key.id, destinationDeviceId: device.id, busIndex: 0, enabled: true }; const add = () => apply('Add external Compressor key', [{ kind: 'sidechain.upsert', route }]);
+    const deviceLock = projects.acquireLock({ projectId: project.id, entityIds: [device.id] }); expect(deviceLock.acquired).toBe(true); try { expect(await add()).toMatchObject({ status: 'locked' }); expect((await observe()).sidechains[route.id]).toBeUndefined(); } finally { projects.releaseLock(deviceLock.lockId!); }
+    expect(await add()).toMatchObject({ status: 'committed' }); const compressed = await measure(); expect(compressed.tracks[target.id].rmsL).toBeLessThan(baseline.tracks[target.id].rmsL * 0.5); expect(compressed.tracks[key.id]).toEqual(baseline.tracks[key.id]);
+    expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[target.id]).toEqual(baseline.tracks[target.id]); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await measure()).tracks[target.id]).toEqual(compressed.tracks[target.id]);
+    const current = (await observe()).sidechains[route.id]; const lock = projects.acquireLock({ projectId: project.id, entityIds: [route.id] }); try { expect(await apply('Disable locked key', [{ kind: 'sidechain.upsert', route: { ...current, enabled: false }, expectedRevision: current.revision }])).toMatchObject({ status: 'locked' }); } finally { projects.releaseLock(lock.lockId!); }
+    expect(await apply('Disable key', [{ kind: 'sidechain.upsert', route: { ...current, enabled: false }, expectedRevision: current.revision }])).toMatchObject({ status: 'committed' }); const disabled = await observe(); expect(await apply('Stale key update', [{ kind: 'sidechain.upsert', route: current, expectedRevision: current.revision }])).toMatchObject({ status: 'conflict' }); expect((await observe()).sidechains).toEqual(disabled.sidechains); expect((await measure()).tracks[target.id]).toEqual(baseline.tracks[target.id]);
+    expect(await apply('Delete disabled key', [{ kind: 'sidechain.delete', routeId: route.id, expectedRevision: disabled.sidechains[route.id].revision }])).toMatchObject({ status: 'committed' }); expect((await observe()).sidechains[route.id]).toBeUndefined(); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await observe()).sidechains[route.id].enabled).toBe(false);
+    const before = await observe(); const now = Date.now(); await authority.install({ version: 1, id: 'sidechain-save', issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60000).toISOString(), maxRuntimeMinutes: 5, readRoots: [], writeRoots: [root], overwritePaths: [], pluginAllowlist: [], allowMicrophone: false, allowMidiInput: false, allowMidiOutput: false }); const saved = await call('project_manage', { action: 'save', projectId: project.id, path: join(root, 'Sidechain routing') }); const stored = JSON.parse(await readFile(join(saved.projectPath as string, 'project.json'), 'utf8')) as AIMuseProject; expect(stored.sidechains).toEqual(before.sidechains);
+  });
+
+  it('rejects deleted tempo and meter targets through authenticated guarded upserts without recreating them', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, arguments_: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: arguments_ } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message?.result as { structuredContent: { data: Record<string, unknown> } }).structuredContent.data;
+    };
+    await call('session_manage', { action: 'join', name: 'Guarded map author' }); const project = (await call('project_observe', {})).project as AIMuseProject;
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('guarded-map'), label: 'Guard map events', commitMode: 'direct', operations }); const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject;
+    const tempoEvent = { ...entityBase('tempo'), tick: 1920, bpm: 140, curve: 'linear' }; const meterEvent = { ...entityBase('meter'), tick: 1920, numerator: 6, denominator: 8 };
+    expect(await apply([{ kind: 'tempo.upsert', event: tempoEvent }, { kind: 'meter.upsert', event: meterEvent }])).toMatchObject({ status: 'committed' }); expect(await apply([{ kind: 'tempo.delete', eventId: tempoEvent.id, expectedRevision: 0 }, { kind: 'meter.delete', eventId: meterEvent.id, expectedRevision: 0 }])).toMatchObject({ status: 'committed' }); const before = await read();
+    for (const operation of [{ kind: 'tempo.upsert', event: tempoEvent, expectedRevision: 0 }, { kind: 'meter.upsert', event: meterEvent, expectedRevision: 0 }]) { expect(await apply([{ kind: 'track.update', trackId: before.trackOrder[0], changes: { gainDb: -9 }, expectedRevision: before.tracks[before.trackOrder[0]].revision }, operation])).toMatchObject({ status: 'conflict' }); const rejected = await read(); expect(rejected.revision).toBe(before.revision); expect(rejected.tracks).toEqual(before.tracks); expect(rejected.tempoEvents[tempoEvent.id]).toBeUndefined(); expect(rejected.timeSignatureEvents[meterEvent.id]).toBeUndefined(); }
+    expect(await apply([{ kind: 'tempo.upsert', event: tempoEvent }, { kind: 'meter.upsert', event: meterEvent }])).toMatchObject({ status: 'committed' }); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).tempoEvents[tempoEvent.id]).toBeUndefined(); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); const final = await read(); expect(final.tempoEvents[tempoEvent.id]).toMatchObject({ bpm: 140, curve: 'linear' }); expect(final.timeSignatureEvents[meterEvent.id]).toMatchObject({ numerator: 6, denominator: 8 }); expect(JSON.stringify(await call('aimuse_help', { topic: 'composition' }))).toContain('requires the event to still exist');
+  });
+
+  it('rejects a deleted send through authenticated guarded upserts and retains deliberate insertion history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, arguments_: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: arguments_ } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message?.result as { structuredContent: { data: Record<string, unknown> } }).structuredContent.data;
+    };
+    await call('session_manage', { action: 'join', name: 'Guarded send author' }); const project = (await call('project_observe', {})).project as AIMuseProject;
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('guarded-send'), label: 'Guard send', commitMode: 'direct', operations }); const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject;
+    const source = project.tracks[project.trackOrder[0]]; const destination = project.tracks[project.trackOrder.find(id => project.tracks[id].kind === 'master')!]; const send = { ...entityBase('send'), sourceTrackId: source.id, destinationTrackId: destination.id, gainDb: -6, preFader: false, enabled: false };
+    expect(await apply([{ kind: 'send.upsert', send }])).toMatchObject({ status: 'committed' }); expect(await apply([{ kind: 'send.delete', sendId: send.id, expectedRevision: 0 }])).toMatchObject({ status: 'committed' }); const before = await read();
+    expect(await apply([{ kind: 'track.update', trackId: source.id, changes: { gainDb: -9 }, expectedRevision: before.tracks[source.id].revision }, { kind: 'send.upsert', send: { ...send, gainDb: -3 }, expectedRevision: 0 }])).toMatchObject({ status: 'conflict' }); const rejected = await read(); expect(rejected.revision).toBe(before.revision); expect(rejected.tracks).toEqual(before.tracks); expect(rejected.sends[send.id]).toBeUndefined();
+    expect(await apply([{ kind: 'send.upsert', send }])).toMatchObject({ status: 'committed' }); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).sends[send.id]).toBeUndefined(); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).sends[send.id]).toMatchObject({ gainDb: -6, preFader: false, enabled: false }); expect(JSON.stringify(await call('aimuse_help', { topic: 'composition' }))).toContain('requires the send to still exist');
+  });
+
+  it('guards exact shared lyrics through authenticated public schemas, atomic edits and history', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, arguments_: Record<string, unknown>) => {
+      const response = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: arguments_ } }, sessionId);
+      expect(response.message?.error).toBeUndefined(); expect(response.message?.result?.isError).not.toBe(true);
+      return (response.message?.result as { structuredContent: { data: Record<string, unknown> } }).structuredContent.data;
+    };
+    const joined = await call('session_manage', { action: 'join', name: 'Guarded lyrics author' }); const actor = joined.actor as { id: string }; const observed = await call('project_observe', {}); const project = observed.project as AIMuseProject;
+    const schema = await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'lyrics.set' }); expect(JSON.stringify(schema.schemas)).toContain('expectedLyrics'); expect(JSON.stringify(schema.schemas)).toContain('200000'); const help = await call('aimuse_help', { topic: 'composition' }); expect(JSON.stringify(help)).toContain('expectedLyrics');
+    const apply = (operations: unknown[]) => call('project_apply', { projectId: project.id, clientOperationId: createId('guarded-lyrics'), label: 'Guard shared lyrics', commitMode: 'direct', operations }); const read = async () => (await call('project_observe', { projectId: project.id })).project as AIMuseProject;
+    const peer = '  First verse\n雪  '; expect(await apply([{ kind: 'lyrics.set', lyrics: peer, expectedLyrics: project.lyrics }])).toMatchObject({ status: 'committed' }); const before = await read(); expect(before.activity.at(-1)?.actor.id).toBe(actor.id);
+    expect(await apply([{ kind: 'track.update', trackId: before.trackOrder[0], changes: { gainDb: -9 }, expectedRevision: before.tracks[before.trackOrder[0]].revision }, { kind: 'lyrics.set', lyrics: 'Stale overwrite', expectedLyrics: project.lyrics }])).toMatchObject({ status: 'conflict' }); const rejected = await read(); expect(rejected.lyrics).toBe(peer); expect(rejected.tracks).toEqual(before.tracks); expect(rejected.revision).toBe(before.revision);
+    const fresh = '  Chorus\n雪  '; expect(await apply([{ kind: 'lyrics.set', lyrics: fresh, expectedLyrics: peer }])).toMatchObject({ status: 'committed' }); expect((await read()).lyrics).toBe(fresh); expect(await call('history_manage', { action: 'undo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).lyrics).toBe(peer); expect(await call('history_manage', { action: 'redo', projectId: project.id })).toMatchObject({ status: 'committed' }); expect((await read()).lyrics).toBe(fresh);
+  });
+
+  it('keeps the studio active through background creation, transient audio comparisons and undo', async () => {
+    const { sessionId } = await initialize();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const { message } = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      const result = message?.result;
+      expect(result?.isError, JSON.stringify(result?.content).slice(0, 300)).toBeFalsy();
+      return { data: (result!.structuredContent as { data: Record<string, unknown> }).data, content: result!.content as { type: string; data?: string }[] };
+    };
+    await call('session_manage', { action: 'join', name: 'Composer' });
+    const humanId = projects.getActiveProjectId();
+    uiAttached = true;
+    await call('transport_manage', { action: 'seek', tick: 1920 });
+    const transport = audio.snapshot();
+    expect(transport.tick).toBe(1920);
+    const { data: opened } = await call('project_manage', { action: 'new', kind: 'song', name: 'Sketch' });
+    expect(opened).toMatchObject({ activeProjectId: humanId, background: true });
+    const projectId = opened.createdProjectId as string;
+    expect(projectId).not.toBe(humanId);
+    const { data: help } = await call('aimuse_help', { topic: 'score', projectId });
+    const example = { ...help.example as object, preview: 'compare' };
+    const { data, content } = await call('project_apply', example);
+    expect(data).toMatchObject({ status: 'committed', revision: 1, preview: { status: 'ready', parts: [
+      { side: 'before', revision: 0, peak: 0 }, { side: 'after', revision: 1, peak: expect.any(Number) },
+    ] } });
+    expect(content.map(block => block.type)).toEqual(['text', 'audio', 'audio']);
+    const wav = Buffer.from(content[2].data!, 'base64');
+    expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
+    expect(wav.subarray(44).some(byte => byte !== 0)).toBe(true);
+    expect(wav.length).toBeLessThan(800_000);
+    expect(projects.getProject(projectId)!.assets).toEqual({});
+    const duplicate = await call('project_apply', example);
+    expect(duplicate.data.status).toBe('duplicate');
+    expect(duplicate.content).toHaveLength(1);
+    const failed = await call('project_apply', { ...example, clientOperationId: 'far', previewAt: 50_000 });
+    expect(failed.data).toMatchObject({ status: 'committed', revision: 2, preview: { status: 'unavailable' } });
+    expect((await call('history_manage', { action: 'undo', projectId })).data.status).toBe('committed');
+    expect(Object.keys(projects.getProject(projectId)!.clips)).toHaveLength(2);
+    expect(projects.getActiveProjectId()).toBe(humanId);
+    expect(audio.snapshot()).toMatchObject({ projectId: humanId, tick: 1920, graphRevision: transport.graphRevision });
+    await call('project_manage', { action: 'activate', projectId });
+    expect(audio.snapshot().projectId).toBe(projectId);
+    uiAttached = false;
+    const { data: headless } = await call('project_manage', { action: 'new', kind: 'sfx' });
+    expect(headless.createdProjectId).toBe(projects.getActiveProjectId());
+  });
+
+  it('builds editable game starters and transforms only a current MIDI target', async () => {
+    const { sessionId } = await initialize();
+    const projectId = projects.getActiveProjectId()!;
+    const rpc = async (name: string, args: Record<string, unknown>) => {
+      const { message } = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(message?.result?.isError, JSON.stringify(message?.result?.content).slice(0, 300)).toBeFalsy();
+      return (message!.result!.structuredContent as { data: Record<string, unknown> }).data;
+    };
+    await rpc('session_manage', { action: 'join', name: 'Game composer' });
+    const { example } = await rpc('aimuse_help', { topic: 'starters' });
+    const first = await rpc('project_apply', example as Record<string, unknown>);
+    expect(first).toMatchObject({ status: 'committed', preview: { status: 'ready' }, deliverableId: expect.any(String) });
+    expect((first.preview as { parts: { peak: number }[] }).parts[0].peak).toBeGreaterThan(0);
+    const { items } = await rpc('project_observe', { projectId, view: 'clips' });
+    const { target } = (items as { target: { clipId: string; revision: number } }[])[0];
+    const edit = { projectId, clientOperationId: 'lift', label: 'Up a third', transform: { target, transpose: 4 }, preview: 'compare' };
+    expect(await rpc('project_apply', edit)).toMatchObject({ status: 'committed', preview: { status: 'ready' } });
+    expect(await rpc('project_observe', { projectId, view: 'notes', clipId: target.clipId })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ pitch: 80 })]) });
+    expect(await rpc('project_apply', { ...edit, clientOperationId: 'stale-lift' })).toMatchObject({ status: 'conflict' });
+    for (const [index, kind] of ['confirm', 'impact', 'explore', 'chase', 'drums', 'chords'].entries()) {
+      const data = await rpc('project_apply', { projectId, clientOperationId: kind, label: kind, starter: { kind, at: 16 + index * 16 } });
+      expect(data, kind).toMatchObject({ status: 'committed' });
+    }
+    const sfx = await rpc('project_observe', { projectId, view: 'sfx' });
+    expect(sfx).toMatchObject({ total: 5, items: expect.arrayContaining([expect.objectContaining({ variantCount: 1, seamlessLoop: true })]) });
+    expect(await rpc('project_observe', { projectId, view: 'structure' })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ energy: .9 })]) });
+  });
+
+  it('discovers, commits, inspects and guards a musical score through tools alone', async () => {
+    const { sessionId } = await initialize();
+    const rpc = async (name: string, args: Record<string, unknown>, invalid = false) => {
+      const { message } = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/call', params: { name, arguments: args } }, sessionId);
+      expect(message?.error).toBeUndefined();
+      expect(Boolean(message?.result?.isError), JSON.stringify(message?.result?.content).slice(0, 300)).toBe(invalid);
+      return (message?.result?.structuredContent as { data: Record<string, unknown> } | undefined)?.data ?? {};
+    };
+    const { actor } = await rpc('session_manage', { action: 'join', name: 'Score editor' });
+    expect(await rpc('aimuse_help', { query: 'transpose' })).toMatchObject({ items: [
+      { tool: 'project_apply', operationKind: 'midi.semantic', schema: { tool: 'aimuse_help', arguments: { topic: 'operation-schemas', operationKind: 'midi.semantic' } } },
+      { tool: 'aimuse_help', arguments: { topic: 'transform' } },
+    ] });
+    expect(await rpc('aimuse_help', { topic: 'tasks', query: 'import media' })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ tool: 'media_manage', required: ['paths'] })]) });
+    expect(await rpc('aimuse_help', { topic: 'presets', query: 'grand piano', limit: 1 })).toMatchObject({ items: [{ bank: 0, program: 0 }] });
+    const { projectId } = await rpc('project_observe', { view: 'tracks' });
+    const example = (await rpc('aimuse_help', { topic: 'score' })).example as { score: Record<string, unknown>[]; projectId: string };
+    expect(example.projectId).toBe(projectId);
+    await rpc('project_apply', { ...example, operations: [{ kind: 'project.rename', name: 'No' }] }, true);
+    await rpc('project_apply', { ...example, score: [...example.score, { name: 'Outside', beats: 1, notes: [[0, 60, 1.5, 92]] }] }, true);
+    expect(projects.getActiveProject()!.revision).toBe(0);
+    const written = await rpc('project_apply', example);
+    expect(written).toMatchObject({ status: 'committed', revision: 1, created: [{ name: 'Keys', notes: 4 }, { name: 'Bass', notes: 2 }] });
+    const duplicate = await rpc('project_apply', example);
+    expect(duplicate.status).toBe('duplicate');
+    expect(duplicate.created).toBeUndefined();
+    const [{ trackId, clipId }] = written.created as { trackId: string; clipId: string }[];
+    for (const view of ['mix', 'events', 'assets', 'structure', 'automation', 'routing', 'takes', 'versions', 'sfx']) {
+      const page = await rpc('project_observe', { view, ...(view === 'events' ? { clipId } : {}) });
+      expect(page).toMatchObject({ projectId, revision: 1, view, items: expect.any(Array) });
+      expect(page.project).toBeUndefined();
+    }
+    const mix = await rpc('media_manage', { action: 'measure-mix', projectId }) as unknown as import('../../src/common/mix-analysis').MixAnalysis;
+    expect(mix.master.samplePeak).toBeGreaterThan(0);
+    expect(mix.tracks[trackId].peakL).toBeGreaterThan(0);
+    const tracks = await rpc('project_observe', { view: 'tracks' });
+    const { target } = (tracks.items as { id: string; target: unknown }[]).find(item => item.id === trackId)!;
+    expect(tracks.project).toBeUndefined();
+    expect(target).toMatchObject({ createdBy: (actor as { id: string }).id });
+    expect(await rpc('project_observe', { view: 'devices', trackId })).toMatchObject({ items: [{ builtinKind: 'soundfont' }] });
+    expect(await rpc('project_observe', { view: 'clips', trackId })).toMatchObject({ items: [{ id: clipId, durationTicks: 7680, loopLengthTicks: 3840 }] });
+    expect(await rpc('project_observe', { view: 'notes', clipId, offset: 2, limit: 1 })).toMatchObject({ nextOffset: 3, total: 4, items: [{ startTick: 1440, pitch: 67, durationTicks: 1440 }] });
+    const add = { projectId, clientOperationId: 'append', label: 'Answer', score: [{ ...example.score[0], target, at: 8 }] };
+    expect(await rpc('project_apply', add)).toMatchObject({ status: 'committed', revision: 2 });
+    expect(await rpc('history_manage', { action: 'undo', projectId })).toMatchObject({ status: 'committed' });
+    expect(await rpc('project_observe', { view: 'clips', trackId })).toMatchObject({ total: 1 });
+    // Appending a clip does not revise its parent. Change the target itself to exercise the guard.
+    expect(await rpc('project_apply', { projectId, label: 'Rename', clientOperationId: 'rename-target',
+      operations: [{ kind: 'track.update', trackId, changes: { name: 'New keys' } }] })).toMatchObject({ status: 'committed' });
+    expect(await rpc('project_apply', { ...add, clientOperationId: 'stale' })).toMatchObject({ status: 'conflict' });
+  });
+
   it('lets a cold client compose and render using only public help payloads and nested tool schemas', async () => {
     const { sessionId } = await initialize();
     const call = async (name: string, arguments_: Record<string, unknown>) => {
@@ -222,17 +1127,56 @@ describe('authenticated localhost MCP contract', () => {
     expect(example.projectId).toBe(project.id);
     const contract = await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'midi.note.add' });
     expect(JSON.stringify(contract.structuredContent!.data.schemas)).toContain('releaseVelocity');
+    const controlContract = await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'midi.control.update' });
+    expect(JSON.stringify(controlContract.structuredContent!.data.schemas)).toContain('controller');
+    const splitContract = await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'clip.split' });
+    expect(JSON.stringify(splitContract.structuredContent!.data.schemas)).toContain('preserveSource');
+    expect(JSON.stringify(splitContract.structuredContent!.data.schemas)).toContain('preserveMidiState');
+    const audioContract = await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'clip.update' });
+    expect(JSON.stringify(audioContract.structuredContent!.data.schemas)).toContain('expectedAssetRevision');
+    expect(JSON.stringify(help.structuredContent!.data)).toContain('expectedAssetRevision');
+    expect(JSON.stringify(help.structuredContent!.data)).toContain('preserveSource=true');
+    expect(JSON.stringify(help.structuredContent!.data)).toContain('preserveMidiState=true');
     const rendering = await call('aimuse_help', { topic: 'rendering' });
-    expect(JSON.stringify(rendering.structuredContent!.data)).toContain('Sampler/drum-rack');
+    expect(JSON.stringify(rendering.structuredContent!.data)).toContain('Saturator');
+    const capabilities = rendering.structuredContent!.data.capabilities as { devices: string[]; eq: string; reverb: string; limiter: string; synth: string; chorus: string; delay: string; gate: string; sampler: string; drumRack: string; saturator: string };
+    expect(capabilities.devices).toContain('saturator'); expect(capabilities.saturator).toContain('no automatic gain compensation, filtering or oversampling');
+    expect(capabilities.devices).toContain('eq'); expect(capabilities.eq).toContain('lowGain/midGain/highGain'); expect(capabilities.eq).toContain('120/6000 Hz');
+    expect(capabilities.devices).toContain('reverb'); expect(capabilities.reverb).toContain('tailMilliseconds');
+    expect(capabilities.devices).toContain('limiter'); expect(capabilities.limiter).toContain('not true-peak'); expect(capabilities.limiter).toContain('normalization');
+    expect(capabilities.devices).toContain('sampler'); expect(capabilities.sampler).toContain('rootNote'); expect(capabilities.sampler).toContain('256 MiB'); expect(capabilities.sampler).toContain('device.update changes.sampler'); expect(capabilities.sampler).toContain('sourceStartSample'); expect(capabilities.sampler).toContain('end frame is exclusive'); expect(capabilities.sampler).toContain('loopEnabled'); expect(capabilities.sampler).toContain('periodic sinc taps');
+    expect(capabilities.devices).toContain('drum-rack'); expect(capabilities.drumRack).toContain('ignoring note length'); expect(capabilities.drumRack).toContain('256 MiB combined distinct encoded WAV bytes per rack'); expect(capabilities.drumRack).toContain('not a total decoded-memory guarantee'); expect(capabilities.drumRack).toContain('device.update changes.drumRack');
+    expect(capabilities.devices).toContain('gate'); expect(capabilities.gate).toContain('6 dB'); expect(capabilities.gate).toContain('fixed 1 ms'); expect(capabilities.gate).toContain('starts closed');
+    expect(capabilities.delay).toContain('not clipped at full scale'); expect(capabilities.delay).toContain('1/(1-feedback)');
+    expect(capabilities.devices).toContain('chorus'); expect(capabilities.chorus).toContain('15 ms'); expect(capabilities.chorus).toContain('quarter cycle'); expect(capabilities.chorus).toContain('Depth 0 retains');
+    expect(capabilities.synth).toContain('1 saw, 2 square'); expect(capabilities.synth).toContain('residual aliasing'); expect(capabilities.synth).toContain('device.parameter.set'); expect(capabilities.synth).toContain('decay (0..10 seconds, default 0)'); expect(capabilities.synth).toContain('sustain (0..1 linear amplitude, default 1)'); expect(capabilities.synth).toContain('actual level at note-off');
     const listed = await request({ jsonrpc: '2.0', id: createRequestId(), method: 'tools/list', params: {} }, sessionId);
     const apply = (listed.message?.result?.tools as Array<{ name: string; inputSchema: unknown }>).find((tool) => tool.name === 'project_apply')!;
-    const schemaText = JSON.stringify(apply.inputSchema);
+    const catalog = await call('aimuse_help', { topic: 'operation-schemas' });
+    const schemaText = JSON.stringify(catalog.structuredContent!.data.schemas);
+    expect(JSON.stringify(apply.inputSchema).length).toBeLessThan(schemaText.length / 4);
+    expect(apply.inputSchema).toMatchObject({ properties: { operations: expect.any(Object), score: expect.any(Object) } });
+    expect(schemaText).toContain('rootNote'); expect(schemaText).toContain('drumRack');
     expect(schemaText).toContain('sourceDurationSamples'); expect(schemaText).toContain('releaseVelocity'); expect(schemaText).toContain('parameters');
     expect(schemaText).not.toContain('provenance.register');
     const committed = await call('project_apply', example); expect(committed.structuredContent!.data.status).toBe('committed');
     const after = await call('project_observe', {}); const state = after.structuredContent!.data.project as { tracks: Record<string, { createdBy: string; name: string }> };
     expect(Object.values(state.tracks).find((track) => track.name === 'Help melody')?.createdBy).toBe(actor.id);
     const duplicate = await call('project_apply', example); expect(duplicate.structuredContent!.data.status).toBe('duplicate');
+    const midiClip = Object.values((after.structuredContent!.data.project as { clips: Record<string, MidiClip> }).clips).find(clip => clip.kind === 'midi')!;
+    const transformSchema = await call('aimuse_help', { topic: 'operation-schemas', operationKind: 'midi.semantic' });
+    expect(JSON.stringify(transformSchema.structuredContent!.data.schemas)).toContain('Explicit selections must be nonempty, unique');
+    const rejectedSelection = await call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Reject stale selected notes', operations: [{ kind: 'midi.semantic', clipId: midiClip.id, action: 'transpose', semitones: 12, noteIds: [midiClip.noteOrder[0], 'missing-selected-note'], expectedRevision: midiClip.revision }] });
+    expect(rejectedSelection.structuredContent!.data.status).toBe('conflict');
+    const unchangedClip = ((await call('project_observe', {})).structuredContent!.data.project as { clips: Record<string, MidiClip> }).clips[midiClip.id];
+    expect(unchangedClip).toEqual(midiClip);
+    const cc = { ...entityBase('control'), tick: 0, controller: 11, value: 1, channel: 0 };
+    const ccAdded = await call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Add expression', operations: [{ kind: 'midi.control.add', clipId: midiClip.id, event: cc, expectedRevision: midiClip.revision }] });
+    expect(ccAdded.structuredContent!.data.status).toBe('committed');
+    const ccEdited = await call('project_apply', { projectId: project.id, clientOperationId: createId('op'), label: 'Edit expression', operations: [{ kind: 'midi.control.update', clipId: midiClip.id, eventId: cc.id, changes: { value: 0.5 }, expectedRevision: midiClip.revision + 1 }] });
+    expect(ccEdited.structuredContent!.data.status).toBe('committed');
+    const ccState = ((await call('project_observe', {})).structuredContent!.data.project as { clips: Record<string, MidiClip> }).clips[midiClip.id];
+    expect(ccState.controls[cc.id]).toMatchObject({ value: 0.5, createdBy: actor.id, updatedBy: actor.id, revision: 1 });
     const soundfontId = (example.operations as Array<{ kind: string; device?: { id: string; builtinKind?: string } }>).find((operation) => operation.device?.builtinKind === 'soundfont')!.device!.id;
     const selected = await call('plugin_manage', { action: 'set-preset', projectId: project.id, deviceId: soundfontId, presetName: 'Fast Strings' });
     expect(selected.structuredContent!.data.status).toBe('committed');
@@ -773,6 +1717,18 @@ describe('authenticated localhost MCP contract', () => {
         },
         clips: { [clip.id]: { startTick: clip.startTick, revision: clip.revision } },
       });
+      projects.releaseLock(rangeLock.lockId!);
+      const clipLock = projects.acquireLock({ projectId: project.id, entityIds: [clip.id] });
+      expect(clipLock.acquired).toBe(true);
+      try {
+        const beforeCascade = projects.getActiveProject();
+        const cascade = await callTool(first.sessionId, 'project_apply', {
+          projectId: project.id, clientOperationId: 'mcp-protected-cascade', label: 'Delete parent of locked clip', commitMode: 'direct',
+          operations: [{ kind: 'track.delete', trackId: timelineTrack.id, cascade: true, expectedRevision: 1 }],
+        });
+        expect(cascade).toMatchObject({ status: 'locked', conflict: { entityId: clip.id, retryable: true } });
+        expect(projects.getActiveProject()).toEqual(beforeCascade);
+      } finally { projects.releaseLock(clipLock.lockId!); }
     } finally {
       projects.releaseLock(entityLock.lockId!);
       projects.releaseLock(rangeLock.lockId!);

@@ -1,3 +1,6 @@
+import type { TrackBounceOrigin } from './track-bounce-origin';
+import type { ActiveVariantRenderOrigin } from './variant-render-origin';
+
 export type Id = string;
 export type ActorKind = 'human' | 'agent' | 'system';
 
@@ -97,6 +100,8 @@ export interface Track extends EntityBase {
   armed: boolean;
   frozen: boolean;
   collapsed: boolean;
+  /** Explicit audio-only opt-in; omission keeps legacy take playback. */
+  compPlaybackEnabled?: boolean;
   routing: TrackRouting;
 }
 
@@ -222,6 +227,74 @@ export interface SoundFontInstrument {
   program: number;
 }
 
+export interface SamplerKeyZone {
+  assetId: Id;
+  /** Optional exact plain-text label, 1..80 code units; never a routing identity. */
+  name?: string;
+  /** Explicit stable per-device identity and zone-level automation opt-in; omitted is legacy static behavior. */
+  automation?: { id: Id; gain: true };
+  rootNote: number;
+  /** Inclusive integer MIDI keys; both endpoints within ±48 semitones of root. */
+  lowerKey: number; upperKey: number;
+  /** Normalized authored velocity, lower inclusive; omitted means zero. */
+  lowerVelocity?: number;
+  /** Upper exclusive except one is included; omitted means one. */
+  upperVelocity?: number;
+  /** Static zone level in dB, -48..+12; omitted means zero. */
+  gainDb?: number;
+  /** Fractional repitch in semitones, ±48, with every tuned key still within ±48 of root. */
+  tuneSemitones?: number;
+  /** Optional static envelope; absent inherits shared AR. Omitted shape is decay 0/sustain 1. */
+  envelope?: { attackSeconds: number; releaseSeconds: number; decaySeconds?: number; sustainLevel?: number };
+  /** Independent source-frame region; omitted bounds use the complete zone WAV. */
+  sourceStartSample?: number;
+  sourceDurationSamples?: number;
+  /** Reverse the selected source interval; omitted/false plays it forward. */
+  reverse?: boolean;
+  /** Repeat through the shared note envelope; omitted/false is a one-shot. */
+  loopEnabled?: boolean;
+  /** Integer source-frame tail/head overlap; zero/omitted is the existing hard loop. */
+  loopCrossfadeSamples?: number;
+}
+
+/** Required base WAV, plus optional independent WAV key zones. */
+export interface SamplerInstrument {
+  assetId: Id;
+  rootNote: number;
+  /** Source frames; omitted bounds play the complete WAV. */
+  sourceStartSample?: number;
+  sourceDurationSamples?: number;
+  reverse?: boolean;
+  /** Repeat the selected region throughout held notes and their release. */
+  loopEnabled?: boolean;
+  /** Linear tail/head overlap in source frames; zero/omitted keeps the original loop. */
+  loopCrossfadeSamples?: number;
+  /** At most sixteen disjoint inclusive ranges. Gaps use the unchanged base. */
+  keyZones?: SamplerKeyZone[];
+}
+
+export interface DrumRackVelocityLayer {
+  assetId: Id;
+  /** Optional exact display name; at most 80 UTF-16 units, with non-whitespace text. */
+  name?: string;
+  /** Normalized authored velocity: lower inclusive, upper exclusive except upper 1. */
+  lower: number; upper: number;
+  /** Static layer gain added to pad/rack gain; -48..12 dB, omitted is zero. */
+  gainDb?: number;
+  /** Static fractional rate tuning; pad + layer must stay within ±48 semitones. */
+  tuneSemitones?: number;
+}
+export interface DrumRackPad {
+  note: number; assetId: Id; gainDb?: number;
+  /** Playback-rate tuning in semitones, ±48; omitted is the original pitch. */
+  tuneSemitones?: number;
+  /** Track-local mute group 1–16; zero/omitted leaves one-shot tails independent. */
+  chokeGroup?: number;
+  /** Up to eight disjoint bands; uncovered velocities use the required base asset. */
+  velocityLayers?: DrumRackVelocityLayer[];
+}
+export interface DrumRackInstrument { pads: DrumRackPad[] }
+
 export interface Device extends EntityBase {
   trackId: Id;
   format: 'builtin' | 'vst3' | 'clap' | 'missing';
@@ -236,6 +309,8 @@ export interface Device extends EntityBase {
   latencySamples: number;
   stateAssetId?: Id;
   soundfont?: SoundFontInstrument;
+  sampler?: SamplerInstrument;
+  drumRack?: DrumRackInstrument;
   presetName?: string;
   parameters: Record<string, DeviceParameter>;
 }
@@ -257,6 +332,7 @@ export interface SidechainRoute extends EntityBase {
 
 export interface AutomationPoint extends EntityBase {
   tick: number;
+  /** Track lanes: normalized 0..1; gainDb = value*72-60, pan = value*2-1. */
   value: number;
   curve: 'hold' | 'linear' | 'bezier';
   tension?: number;
@@ -264,14 +340,21 @@ export interface AutomationPoint extends EntityBase {
 
 export interface AutomationLane extends EntityBase {
   trackId: Id;
-  target: { kind: 'track'; parameter: 'gainDb' | 'pan' } | { kind: 'device'; deviceId: Id; parameterId: string };
+  target: { kind: 'track'; parameter: 'gainDb' | 'pan' } | { kind: 'device'; deviceId: Id; parameterId: string; /** Stable opted-in Sampler zone; gain only, normalized -48..12 dB. */ samplerZoneId?: Id };
   points: Record<Id, AutomationPoint>;
   pointOrder: Id[];
+  /** Omitted in older projects: automation playback stays active. */
+  bypassed?: boolean;
   armed: boolean;
   visible: boolean;
 }
 
 export type MediaKind = 'soundfont' | 'audio' | 'midi' | 'plugin-state' | 'analysis' | 'audition' | 'checkpoint';
+
+/** One imported forward/infinite whole-frame WAV loop; end is excluded. */
+export interface WavSampleLoop { startFrame: number; endFrame: number }
+/** Source-frame cue from one uncompressed WAV data block; ID retains its file identity. */
+export interface WavCuePoint { id: number; frame: number; label?: string }
 
 export interface MediaAsset extends EntityBase {
   kind: MediaKind;
@@ -286,7 +369,11 @@ export interface MediaAsset extends EntityBase {
   channels?: number;
   durationSamples?: number;
   soundfontPresets?: SoundFontPreset[];
+  sampleLoop?: WavSampleLoop;
+  sampleCues?: WavCuePoint[];
   source?: 'import' | 'recording' | 'generation' | 'render' | 'system';
+  renderOrigin?: ActiveVariantRenderOrigin;
+  trackBounceOrigin?: TrackBounceOrigin;
 }
 
 export type GenerationProvider = 'elevenlabs' | 'stability' | 'lyria';

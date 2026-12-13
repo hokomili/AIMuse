@@ -1,0 +1,74 @@
+import { comparisonModes } from '../fixtures/comparison-modes';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createId, createTrack, entityBase, HUMAN_ACTOR, nowIso, type Clip, type Fade, type MidiClip, type ProjectOperation, type ProjectTransaction } from '@aimuse/core';
+import { HumanVariantComparisonSummarySchema, type HumanVariantComparison } from '../../src/common/human-variants';
+import { AudioEngineController } from '../../src/main/audio-engine';
+import { RecoveryJournal } from '../../src/main/journal';
+import { ProjectService } from '../../src/main/project-service';
+import { TransactionTraceStore } from '../../src/main/trace-store';
+
+type Shaping = Pick<Clip, 'fadeIn' | 'fadeOut' | 'loopEnabled' | 'loopLengthTicks'>;
+type Frames = { base: Shaping | null; main: Shaping | null; variant: Shaping | null };
+type Comparison = HumanVariantComparison & { clipChanges?: { clipId: string; shaping?: Frames }[] };
+type Field = 'fadeInDuration' | 'fadeOutDuration' | 'fadeInCurve' | 'fadeOutCurve' | 'loopLengthTicks' | 'loopEnabled';
+const fields = ['fadeInDuration', 'fadeOutDuration', 'fadeInCurve', 'fadeOutCurve', 'loopLengthTicks'] as const;
+const cases = comparisonModes(fields, (['branch-only', 'main-only', 'converged', 'conflicting'] as const));
+
+describe('human comparison captures exact recorded clip fades and loops', () => {
+  let root: string; let audio: AudioEngineController; let journal: RecoveryJournal; let projects: ProjectService; let projectId: string; let trackId: string; let clipId: string;
+  const evidenceRoot = process.env.AIMUSE_VARIANT_CLIP_SHAPING_EVIDENCE_DIR;
+  beforeEach(async () => {
+    if (evidenceRoot) await mkdir(evidenceRoot, { recursive: true }); root = await mkdtemp(join(evidenceRoot ?? tmpdir(), 'variant-clip-shaping-'));
+    audio = new AudioEngineController(); vi.spyOn(audio, 'start').mockRejectedValue(new Error('Native engine start is outside this source fixture.'));
+    journal = new RecoveryJournal(join(root, 'recovery')); projects = new ProjectService({ appVersion: 'test', checkpointRoot: join(root, 'checkpoints'), journal, trace: new TransactionTraceStore(join(root, 'traces')), audio });
+    await projects.initialize(); projectId = projects.getActiveProjectId()!; const track = createTrack('midi', 'Clip shaping track', '#22d3ee', HUMAN_ACTOR); track.routing.outputTrackId = Object.values(projects.getProject(projectId)!.tracks).find(value => value.kind === 'master')!.id; trackId = track.id; const clip = newClip('Original clip'); clipId = clip.id; expect(await projects.apply(transaction([{ kind: 'track.add', track }, { kind: 'clip.add', clip }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' });
+  });
+  afterEach(async () => { expect(audio.start).not.toHaveBeenCalled(); await audio.stop(); vi.restoreAllMocks(); if (!evidenceRoot) await rm(root, { recursive: true, force: true }); });
+  function newClip(name: string): MidiClip { return { ...entityBase('clip', HUMAN_ACTOR), kind: 'midi', trackId, name, color: '#8b5cf6', startTick: 1920, durationTicks: 960, muted: false, gainDb: 0, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: {}, noteOrder: [], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] }; }
+  function transaction(operations: ProjectOperation[]): ProjectTransaction { return { id: createId('tx'), clientOperationId: createId('op'), projectId, actor: HUMAN_ACTOR, label: 'Recorded clip shaping fixture', createdAt: nowIso(), checkpointPolicy: 'none', operations }; }
+  function request(variantId: string) { const project = projects.getProject(projectId)!; const variant = project.variants[variantId]; return { action: 'compare', expectedProject: { projectId, createdAt: project.createdAt, revision: project.revision }, expectedVariant: { variantId, createdAt: variant.createdAt, revision: variant.revision, status: 'active', baseCheckpointId: variant.baseCheckpointId, snapshotAssetId: variant.snapshotAssetId, projectRevision: variant.projectRevision } }; }
+  async function compare(variantId: string): Promise<Comparison> { const response = await projects.manageHumanVariants(request(variantId)); expect(response.kind).toBe('comparison'); if (response.kind !== 'comparison') throw new Error('Expected human comparison.'); expect(HumanVariantComparisonSummarySchema.safeParse(response.comparison).success).toBe(true); return response.comparison; }
+  async function bytes() { const project = projects.getProject(projectId)!; const values: Record<string, string> = {}; for (const asset of Object.values(project.assets)) if (asset.kind === 'checkpoint') values[asset.id] = createHash('sha256').update(await readFile(projects.getAssetSource(projectId, asset.id)!)).digest('hex'); return values; }
+  function shaping(clip: Clip): Shaping { return { fadeIn: { ...clip.fadeIn }, fadeOut: { ...clip.fadeOut }, loopEnabled: clip.loopEnabled, ...(clip.loopLengthTicks === undefined ? {} : { loopLengthTicks: clip.loopLengthTicks }) }; }
+  function base(): Shaping { return shaping(projects.getProject(projectId)!.clips[clipId]); }
+  function changes(original: Shaping, field: Field, value: number | Fade['curve'] | boolean): Partial<Shaping> {
+    if (field === 'fadeInDuration') return { fadeIn: { ...original.fadeIn, durationTicks: value as number } }; if (field === 'fadeOutDuration') return { fadeOut: { ...original.fadeOut, durationTicks: value as number } }; if (field === 'fadeInCurve') return { fadeIn: { ...original.fadeIn, curve: value as Fade['curve'] } }; if (field === 'fadeOutCurve') return { fadeOut: { ...original.fadeOut, curve: value as Fade['curve'] } }; return field === 'loopEnabled' ? { loopEnabled: value as boolean } : { loopLengthTicks: value as number };
+  }
+  async function readOnly(variantId: string) { const before = structuredClone(projects.getProject(projectId)); const snapshots = await bytes(); const core = await projects.compareBranch(variantId); const prepare = vi.spyOn(audio, 'prepareProject'); const append = vi.spyOn(journal, 'appendTransaction'); const human = await compare(variantId); const { textChanges: _text, orderChanges: _orders, trackChanges: _tracks, clipChanges: _clips, variantId: comparedVariantId, changes, rootChanges, comparisonCapture, conflicts } = human; expect({ variantId: comparedVariantId, changes, rootChanges, comparisonCapture, conflicts }).toEqual(core); expect(_text).toEqual({}); expect(_orders === undefined || typeof _orders === 'object').toBe(true); expect(_tracks === undefined || Array.isArray(_tracks)).toBe(true); expect(_clips).toBeDefined(); expect(projects.getProject(projectId)).toEqual(before); expect(await bytes()).toEqual(snapshots); expect(prepare).not.toHaveBeenCalled(); expect(append).not.toHaveBeenCalled(); return human; }
+
+  it.each(cases)('captures exact %s frames for %s with unchanged whole-clip conflicts', async (field, mode) => {
+    const original = base(); const curve = field === 'fadeInCurve' || field === 'fadeOutCurve'; const a = curve ? 'equal-power' : field === 'loopLengthTicks' ? 3840 : 240; const b = curve ? 's-curve' : field === 'loopLengthTicks' ? 1921 : 480; const branchChanges = changes(original, field, a); const mainChanges = changes(original, field, mode === 'conflicting' ? b : a); const { variantId } = await projects.createBranch(projectId, 'Fade and loop'); if (mode !== 'main-only') expect(await projects.applyBranch(variantId, transaction([{ kind: 'clip.update', clipId, changes: branchChanges }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); if (mode !== 'branch-only') expect(await projects.apply(transaction([{ kind: 'clip.update', clipId, changes: mainChanges }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const human = await readOnly(variantId); const row = human.clipChanges!.find(value => value.clipId === clipId)!; expect(row.shaping).toEqual({ base: original, main: { ...original, ...(mode === 'branch-only' ? {} : mainChanges) }, variant: { ...original, ...(mode === 'main-only' ? {} : branchChanges) } }); expect(human.conflicts.includes(`clips.${clipId}`)).toBe(mode === 'conflicting'); expect(Object.keys(row.shaping!.variant!).sort()).toEqual(['fadeIn', 'fadeOut', 'loopEnabled', ...(mode === 'main-only' || field !== 'loopLengthTicks' ? [] : ['loopLengthTicks'])].sort()); expect(Object.keys(row.shaping!.variant!.fadeIn).sort()).toEqual(['durationTicks', 'curve'].sort()); expect(JSON.stringify(row.shaping)).not.toContain(root);
+  });
+
+  it.each(['branch-only', 'main-only', 'converged'] as const)('captures true and false loop flags for %s without filling optional length', async mode => {
+    const original = base(); const { variantId } = await projects.createBranch(projectId, 'Loop flag'); if (mode !== 'main-only') expect(await projects.applyBranch(variantId, transaction([{ kind: 'clip.update', clipId, changes: { loopEnabled: true } }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); if (mode !== 'branch-only') expect(await projects.apply(transaction([{ kind: 'clip.update', clipId, changes: { loopEnabled: true } }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect((await readOnly(variantId)).clipChanges!.find(value => value.clipId === clipId)!.shaping).toEqual({ base: original, main: { ...original, loopEnabled: mode !== 'branch-only' }, variant: { ...original, loopEnabled: mode !== 'main-only' } });
+  });
+
+  it.each(['branch-only', 'main-only'] as const)('keeps added %s clip shaping sides absent and optional length unset', async mode => {
+    const { variantId } = await projects.createBranch(projectId, 'Added fade'); const clip = newClip('Added'); clip.fadeIn = { durationTicks: 1, curve: 's-curve' }; clip.fadeOut = { durationTicks: 0, curve: 'equal-power' }; const tx = transaction([{ kind: 'clip.add', clip }]); expect(mode === 'branch-only' ? await projects.applyBranch(variantId, tx, HUMAN_ACTOR) : await projects.apply(tx, HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const value = shaping(clip); expect((await readOnly(variantId)).clipChanges!.find(row => row.clipId === clip.id)!.shaping).toEqual({ base: null, main: mode === 'main-only' ? value : null, variant: mode === 'branch-only' ? value : null });
+  });
+
+  it.each(['branch-only', 'main-only'] as const)('keeps removed %s clip shaping side absent with captured original values', async mode => {
+    const original = base(); const { variantId } = await projects.createBranch(projectId, 'Removed fade'); const tx = transaction([{ kind: 'clip.delete', clipId }]); expect(mode === 'branch-only' ? await projects.applyBranch(variantId, tx, HUMAN_ACTOR) : await projects.apply(tx, HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect((await readOnly(variantId)).clipChanges!.find(value => value.clipId === clipId)!.shaping).toEqual({ base: original, main: mode === 'main-only' ? null : original, variant: mode === 'branch-only' ? null : original });
+  });
+
+  it('returns deeply detached fade frames whose mutation cannot change canonical content or snapshots', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'Detached shaping'); expect(await projects.applyBranch(variantId, transaction([{ kind: 'clip.update', clipId, changes: { fadeIn: { durationTicks: 240, curve: 's-curve' } } }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const before = structuredClone(projects.getProject(projectId)); const branch = await projects.getBranch(variantId); const core = await projects.compareBranch(variantId); const snapshots = await bytes(); const frame = (await compare(variantId)).clipChanges!.find(value => value.clipId === clipId)!.shaping; expect(frame).toBeDefined(); const original = structuredClone(frame); frame!.base!.fadeIn.durationTicks = 999; frame!.main!.fadeOut.curve = 'equal-power'; frame!.variant!.loopLengthTicks = 1; expect(projects.getProject(projectId)).toEqual(before); expect(await projects.getBranch(variantId)).toEqual(branch); expect(await projects.compareBranch(variantId)).toEqual(core); expect(await bytes()).toEqual(snapshots); expect((await compare(variantId)).clipChanges!.find(value => value.clipId === clipId)!.shaping).toEqual(original);
+  });
+
+  it.each(['name', 'gainDb'] as const)('omits equal shaping frames for a %s-only change while retaining other details', async field => {
+    const { variantId } = await projects.createBranch(projectId, 'Other clip values'); expect(await projects.applyBranch(variantId, transaction([{ kind: 'clip.update', clipId, changes: { [field]: field === 'name' ? 'Another clip' : -3 } }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect((await readOnly(variantId)).clipChanges!.find(value => value.clipId === clipId)!).not.toHaveProperty('shaping'); expect(Object.keys(await projects.compareBranch(variantId)).sort()).toEqual(['variantId', 'changes', 'rootChanges', 'comparisonCapture', 'conflicts'].sort());
+  });
+
+  it('preserves recorded zero and large integer ticks without normalizing an unset loop length', async () => {
+    const original = base(); const { variantId } = await projects.createBranch(projectId, 'Recorded shaping'); const update: Shaping = { fadeIn: { durationTicks: 0, curve: 'equal-power' }, fadeOut: { durationTicks: 1_000_000_001, curve: 's-curve' }, loopEnabled: false }; expect(await projects.applyBranch(variantId, transaction([{ kind: 'clip.update', clipId, changes: update }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const row = (await readOnly(variantId)).clipChanges!.find(value => value.clipId === clipId)!; expect(row.shaping).toEqual({ base: original, main: original, variant: update }); expect(row.shaping!.variant).not.toHaveProperty('loopLengthTicks');
+  });
+
+  it('retains whole-clip conflict for disjoint fade and loop edits', async () => {
+    const original = base(); const { variantId } = await projects.createBranch(projectId, 'Disjoint shaping'); const branchChanges = { fadeIn: { durationTicks: 240, curve: 'linear' as const } }; const mainChanges = { loopEnabled: true, loopLengthTicks: 1920 }; expect(await projects.applyBranch(variantId, transaction([{ kind: 'clip.update', clipId, changes: branchChanges }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect(await projects.apply(transaction([{ kind: 'clip.update', clipId, changes: mainChanges }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const human = await readOnly(variantId); expect(human.conflicts).toContain(`clips.${clipId}`); expect(human.clipChanges!.find(value => value.clipId === clipId)!.shaping).toEqual({ base: original, main: { ...original, ...mainChanges }, variant: { ...original, ...branchChanges } });
+  });
+});

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Only the Apple signing operation needs the login Keychain session.
+case "$1" in
+  find-identity) unset HOME ;;
+esac
+exec /usr/bin/security "$@"

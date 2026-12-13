@@ -1,11 +1,22 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, session, type IpcMainInvokeEvent } from 'electron';
+import { mkdirSync } from 'node:fs';
+import { runCli } from './cli';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HUMAN_ACTOR, type AuthorityPolicy, type ProjectTransaction } from '@aimuse/core';
 import { IPC, type ExportRequest, type HumanLockRequest, type NewProjectOptions, type TimelineSelection } from '../common/contracts';
 import { buildAgentClientSetup, isAgentClientId, type AgentClientSetupResult } from '../common/agent-clients';
 import { readAuthorityPolicyFile } from './authority-policy-file';
+import { masterPeakLimiterRequest } from '../common/master-peak-limiter';
+import { createMidiNoteClipboardAccess } from './midi-note-clipboard';
+import { createClipClipboardAccess } from './clip-clipboard';
+import { createMidiEventClipboardAccess } from './midi-event-clipboard';
+import { createAutomationClipboardAccess } from './automation-clipboard';
+import { createRendererDiagnosticAccess } from './renderer-diagnostic';
+import { sendEditorEvent } from './editor-event-forwarding';
+import { installEditorProcessRecovery, type EditorRecoveryHandle } from './editor-process-recovery';
 import { EditorPresentationLifecycle, installEarlyBackgroundPresentation } from './editor-presentation-lifecycle';
+import { createRendererSurfaceInitializer } from './renderer-surface';
 import { EngineRuntime } from './engine-runtime';
 import { bootstrapMcpBridgeEntry, buildMcpBridgeLaunch } from './mcp-bridge-entry';
 import { runMcpStdioBridge } from './mcp-stdio-bridge';
@@ -15,19 +26,37 @@ import { profileIdForPath } from './profile-identity';
 import { nativeExecutableName } from './platform';
 import { AIMUSE_PROTOCOL_SCHEME } from './protocol-config';
 import { assertTrustedRenderer, denyPermissionCheck, denyPermissionRequest, denyWindowOpen, guardRendererNavigation, preventWebviewAttachment } from './renderer-security';
-import { evaluateShowRequest, parseSecondInstanceRequest, parseStartupRequest, shouldAcceptQuit, shouldInitializePrimary, shouldStartInBackground, type SingleInstanceRequest } from './single-instance';
+import { evaluateShowRequest, parseSecondInstanceRequest, parseStartupRequest, shouldAcceptQuit, shouldInitializePrimary, shouldStartInBackground, shouldStartMcp, type SingleInstanceRequest } from './single-instance';
 
 declare const MAIN_WINDOW_VITE_DEV_SERVER_URL: string | undefined;
 declare const MAIN_WINDOW_VITE_NAME: string;
 
-let mainWindow: BrowserWindow | undefined; let runtime: EngineRuntime; let shutdownComplete = false; let shutdownPending = false; let ready: Promise<void> | undefined; let rendererSurfaceReady: Promise<void> | undefined;
-const applicationArguments = process.argv.slice(app.isPackaged ? 1 : 2); const valueFlag = (name: string): string | undefined => applicationArguments.find((argument) => argument.startsWith(`${name}=`))?.slice(name.length + 1); const bridgeBootstrap = bootstrapMcpBridgeEntry(applicationArguments, app); const bridgeEntry = bridgeBootstrap.entry; const bridgeMode = bridgeBootstrap.requested; const startupRequest = parseStartupRequest(applicationArguments); const headless = startupRequest.command === 'headless'; const connectionFile = valueFlag('--write-mcp-connection'); const authorityPolicyPath = valueFlag('--authority-policy'); const trustedFolders = applicationArguments.filter((argument) => argument.startsWith('--trust-folder=')).map((argument) => argument.slice('--trust-folder='.length)); const explicitUserData = valueFlag('--user-data-dir');
+let mainWindowRecovery: EditorRecoveryHandle | undefined;
+let mainWindow: BrowserWindow | undefined; let runtime: EngineRuntime; let shutdownComplete = false; let shutdownPending = false; let ready: Promise<void> | undefined;
+const applicationArguments = process.argv.slice(app.isPackaged ? 1 : 2);
+const cliMode = applicationArguments[0] === '--cli';
+const disableMcp = cliMode || !shouldStartMcp(applicationArguments);
+const valueFlag = (name: string): string | undefined => applicationArguments.find((argument) => argument.startsWith(`${name}=`))?.slice(name.length + 1);
+const bridgeBootstrap = cliMode ? { requested: false, entry: undefined, failed: false } : bootstrapMcpBridgeEntry(applicationArguments, app);
+const bridgeEntry = bridgeBootstrap.entry;
+const bridgeMode = bridgeBootstrap.requested;
+const startupRequest = parseStartupRequest(cliMode ? ['--headless'] : applicationArguments);
+const headless = startupRequest.command === 'headless';
+const connectionFile = valueFlag('--write-mcp-connection');
+const authorityPolicyPath = valueFlag('--authority-policy');
+const trustedFolders = applicationArguments.filter((argument) => argument.startsWith('--trust-folder=')).map((argument) => argument.slice('--trust-folder='.length));
+const explicitUserData = valueFlag('--user-data-dir');
 if (!bridgeMode) {
   installEarlyBackgroundPresentation(shouldStartInBackground(startupRequest), app);
-  if (explicitUserData) { const path = resolve(explicitUserData); app.setPath('userData', path); app.setName(`AIMuse-${profileIdForPath(path).slice(0, 12).toLowerCase()}`); }
+  if (cliMode) {
+    app.disableHardwareAcceleration();
+    const cliData = join(app.getPath('appData'), 'AIMuse CLI');
+    mkdirSync(cliData, { recursive: true, mode: 0o700 });
+    app.setPath('userData', cliData);
+  } else if (explicitUserData) { const path = resolve(explicitUserData); app.setPath('userData', path); app.setName(`AIMuse-${profileIdForPath(path).slice(0, 12).toLowerCase()}`); }
 }
-const hasLock = bridgeMode || app.requestSingleInstanceLock({ command: startupRequest.command, ...(startupRequest.instanceId ? { instanceId: startupRequest.instanceId } : {}), ...(startupRequest.profileId ? { profileId: startupRequest.profileId } : {}), ...(startupRequest.showRequestId ? { showRequestId: startupRequest.showRequestId } : {}) });
-if (!bridgeMode) protocol.registerSchemesAsPrivileged([AIMUSE_PROTOCOL_SCHEME]);
+const hasLock = cliMode || bridgeMode || app.requestSingleInstanceLock({ command: startupRequest.command, ...(startupRequest.instanceId ? { instanceId: startupRequest.instanceId } : {}), ...(startupRequest.profileId ? { profileId: startupRequest.profileId } : {}), ...(startupRequest.showRequestId ? { showRequestId: startupRequest.showRequestId } : {}) });
+if (!bridgeMode && !cliMode) protocol.registerSchemesAsPrivileged([AIMUSE_PROTOCOL_SCHEME]);
 function canAttachEditor(): boolean { return !shutdownPending && !shutdownComplete && shouldInitializePrimary(startupRequest); }
 const editorPresentation = new EditorPresentationLifecycle({
   setActivationPolicy: (policy) => { app.setActivationPolicy(policy); },
@@ -68,14 +97,11 @@ async function registerRendererProtocol(): Promise<void> {
   });
 }
 
-async function ensureRendererSurface(): Promise<void> {
-  rendererSurfaceReady ??= (async () => {
-    session.defaultSession.setPermissionCheckHandler(denyPermissionCheck);
-    session.defaultSession.setPermissionRequestHandler(denyPermissionRequest);
-    await registerRendererProtocol();
-  })();
-  await rendererSurfaceReady;
-}
+const ensureRendererSurface = createRendererSurfaceInitializer(async () => {
+  session.defaultSession.setPermissionCheckHandler(denyPermissionCheck);
+  session.defaultSession.setPermissionRequestHandler(denyPermissionRequest);
+  await registerRendererProtocol();
+});
 
 function revealAttachedEditor(): boolean {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -86,37 +112,54 @@ function revealAttachedEditor(): boolean {
 }
 
 async function createWindow(): Promise<boolean> {
-  return editorPresentation.show(async () => {
-    await ensureRendererSurface();
-    if (!canAttachEditor()) return;
-    const window = new BrowserWindow({
-      width: 1580, height: 980, minWidth: 1080, minHeight: 680,
-      backgroundColor: '#090a0f', title: 'AIMuse', show: false,
-      webPreferences: {
-        preload: join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true,
-        nodeIntegration: false, webSecurity: true, allowRunningInsecureContent: false,
-      },
+  let entryLoaded = true;
+  try {
+    const attached = await editorPresentation.show(async () => {
+      await ensureRendererSurface();
+      if (!canAttachEditor()) return;
+      let created: BrowserWindow | undefined; let recovery: EditorRecoveryHandle | undefined;
+      try {
+        const window = new BrowserWindow({
+          width: 1580, height: 980, minWidth: 1080, minHeight: 680,
+          backgroundColor: '#090a0f', title: 'AIMuse', show: false,
+          webPreferences: {
+            preload: join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true,
+            nodeIntegration: false, nodeIntegrationInSubFrames: false, webSecurity: true, allowRunningInsecureContent: false,
+          },
+        });
+        created = window;
+        window.webContents.setWindowOpenHandler(denyWindowOpen);
+        window.webContents.on('will-navigate', (event, url) => guardRendererNavigation(event, url, MAIN_WINDOW_VITE_DEV_SERVER_URL));
+        const rendererEntry = MAIN_WINDOW_VITE_DEV_SERVER_URL || 'aimuse://app/index.html';
+        recovery = installEditorProcessRecovery(window, {
+          isCurrent: () => mainWindow === window,
+          canRecover: canAttachEditor,
+          setRendererAvailable: (available) => { if (mainWindow === window) runtime.setUiAttached(available); },
+          loadEntry: () => window.loadURL(rendererEntry),
+          showDialog: (options) => { window.show(); window.focus(); return dialog.showMessageBox(window, options); },
+        });
+        window.on('closed', () => {
+          if (mainWindow === window) { mainWindow = undefined; mainWindowRecovery = undefined; runtime.setUiAttached(false); }
+          void editorPresentation.detached();
+        });
+        window.once('ready-to-show', () => {
+          if (mainWindow === window && !window.isDestroyed()) { window.show(); window.focus(); }
+        });
+        // Publish only a fully configured owner; failed pages retain their recovery surface.
+        mainWindow = window; mainWindowRecovery = recovery; runtime.setUiAttached(false);
+        entryLoaded = await recovery.loadEntry();
+      } catch (cause) {
+        if (created && mainWindow === created) { mainWindow = undefined; mainWindowRecovery = undefined; try { runtime.setUiAttached(false); } catch { /* Presentation feedback cannot stop readiness. */ } }
+        try { recovery?.dispose(); } catch { /* The unpublished window has no IPC authority. */ }
+        try { created?.destroy(); } catch { /* Never reveal or trust an incomplete window. */ }
+        throw cause;
+      }
     });
-    mainWindow = window;
-    runtime.setUiAttached(true);
-    window.webContents.setWindowOpenHandler(denyWindowOpen);
-    window.webContents.on('will-navigate', (event, url) => guardRendererNavigation(event, url, MAIN_WINDOW_VITE_DEV_SERVER_URL));
-    window.on('closed', () => {
-      if (mainWindow === window) mainWindow = undefined;
-      runtime.setUiAttached(false);
-      void editorPresentation.detached();
-    });
-    window.once('ready-to-show', () => {
-      if (mainWindow === window && !window.isDestroyed()) { window.show(); window.focus(); }
-    });
-    try {
-      if (MAIN_WINDOW_VITE_DEV_SERVER_URL) await window.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
-      else await window.loadURL('aimuse://app/index.html');
-    } catch (error) {
-      if (!window.isDestroyed()) window.destroy();
-      throw error;
-    }
-  });
+    return attached && entryLoaded;
+  } catch {
+    // Keep the started engine ready; only a later admitted show retries initialization.
+    return false;
+  }
 }
 
 function nativeDialogPathOptions(access: 'read' | 'write', currentDirectory?: string) {
@@ -189,6 +232,8 @@ async function importMedia(projectId?: string) {
 }
 
 async function exportProject(request: Omit<ExportRequest, 'destination'>) {
+  const limiter = masterPeakLimiterRequest(request, true);
+  if (limiter !== undefined) request = { ...structuredClone(request), masterPeakLimiter: limiter };
   const project = runtime.projects.getProject(request.projectId);
   if (!project) return { exported: false, warnings: ['Project is not open.'] };
   const folderLike = request.kind === 'stems' || request.kind === 'sfx-batch';
@@ -228,12 +273,52 @@ async function getAgentClientSettings(value: unknown): Promise<AgentClientSetupR
 }
 
 function registerIpc(): void {
-  handle(IPC.bootstrap, () => runtime.projects.snapshot()); handle(IPC.newProject, (options: NewProjectOptions) => runtime.projects.create(options, HUMAN_ACTOR)); handle(IPC.activateProject, (projectId: string) => runtime.projects.activate(projectId)); handle(IPC.applyTransaction, (transaction: ProjectTransaction) => runtime.projects.apply(transaction, HUMAN_ACTOR)); handle(IPC.undo, (projectId?: string) => runtime.projects.undo(projectId, HUMAN_ACTOR)); handle(IPC.redo, (projectId?: string) => runtime.projects.redo(projectId, HUMAN_ACTOR)); handle(IPC.openProjects, openProjects); handle(IPC.saveProject, (projectId?: string) => saveProject(projectId)); handle(IPC.saveProjectAs, (projectId?: string) => saveProject(projectId, true)); handle(IPC.closeProject, closeProject); handle(IPC.acquireHumanLock, (request: HumanLockRequest) => runtime.projects.acquireLock(request)); handle(IPC.refreshHumanLock, (lockId: string) => runtime.projects.refreshLock(lockId)); handle(IPC.holdHumanLock, (lockId: string) => runtime.projects.holdLock(lockId)); handle(IPC.releaseHumanLock, (lockId: string) => runtime.projects.releaseLock(lockId)); handle(IPC.updateSelection, (selection?: TimelineSelection) => runtime.projects.setSelection(selection)); handle(IPC.transport, (action: 'play' | 'record' | 'pause' | 'stop' | 'seek' | 'loop', options?: Parameters<AudioEngineTransport>[1]) => runtime.audio.transport(action, options)); handle(IPC.stopAgents, (projectId?: string) => { runtime.mcp.cancelQueuedMutations(projectId); return runtime.projects.stopAgents(projectId); });
-  handle(IPC.engineStatus, () => ({ ...runtime.status(), startsAtLogin: app.getLoginItemSettings().openAtLogin })); handle(IPC.engineStartAtLogin, (enabled: boolean) => { app.setLoginItemSettings({ openAtLogin: enabled, args: ['--headless'] }); return { ...runtime.status(), startsAtLogin: app.getLoginItemSettings().openAtLogin }; }); handle(IPC.agentClientSettings, getAgentClientSettings); handle(IPC.showApplicationMenu, () => { if (mainWindow && !mainWindow.isDestroyed()) Menu.getApplicationMenu()?.popup({ window: mainWindow }); }); handle(IPC.resolveJob, (jobId: string, decision: 'allow-once' | 'allow-session' | 'allow-always' | 'deny') => runtime.projects.resolveJob(jobId, decision)); handle(IPC.cancelJob, (jobId: string) => runtime.projects.cancelJob(jobId)); handle(IPC.importMedia, importMedia); handle(IPC.exportProject, exportProject); handle(IPC.checkpointCreate, (projectId: string, name: string) => runtime.projects.createCheckpoint(projectId, name, HUMAN_ACTOR)); handle(IPC.checkpointRestore, (projectId: string, checkpointId: string) => runtime.projects.restoreCheckpoint(projectId, checkpointId, HUMAN_ACTOR)); handle(IPC.scanPlugins, () => runtime.plugins.scan(undefined, HUMAN_ACTOR)); handle(IPC.installAuthorityPolicy, (policy: AuthorityPolicy) => runtime.authority.install(policy)); handle(IPC.replayTrace, (projectId: string, transactionId: string) => runtime.projects.replayTrace(projectId, transactionId));
+  const clipClipboard = createClipClipboardAccess(clipboard);
+  handle(IPC.readClipClipboard, () => { try { return { ok: true, phrase: clipClipboard.read() }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot read the system clipboard.' }; } });
+  handle(IPC.writeClipClipboard, (phrase: unknown) => { try { clipClipboard.write(phrase); return { ok: true }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot write to the system clipboard.' }; } });
+  const diagnosticAccess = createRendererDiagnosticAccess(clipboard, { appVersion: app.getVersion(), platform: process.platform, arch: process.arch });
+  handle(IPC.copyRendererDiagnostic, (value: unknown) => {
+    try { diagnosticAccess.copy(value); return { ok: true }; }
+    catch { return { ok: false, error: 'Cannot copy diagnostics. Try again.' }; }
+  });
+  const eventClipboard = createMidiEventClipboardAccess(clipboard);
+  handle(IPC.readMidiEventClipboard, () => { try { return { ok: true, phrase: eventClipboard.read() }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot read the system clipboard.' }; } });
+  handle(IPC.writeMidiEventClipboard, (phrase: unknown) => { try { eventClipboard.write(phrase); return { ok: true }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot write to the system clipboard.' }; } });
+  const automationClipboard = createAutomationClipboardAccess(clipboard);
+  handle(IPC.readAutomationClipboard, () => { try { return { ok: true, phrase: automationClipboard.read() }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot read the system clipboard.' }; } });
+  handle(IPC.writeAutomationClipboard, (phrase: unknown) => { try { automationClipboard.write(phrase); return { ok: true }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot write to the system clipboard.' }; } });
+  const noteClipboard = createMidiNoteClipboardAccess(clipboard);
+  handle(IPC.readMidiNoteClipboard, () => { try { return { ok: true, phrase: noteClipboard.read() }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot read the system clipboard.' }; } });
+  handle(IPC.writeMidiNoteClipboard, (phrase: unknown) => { try { noteClipboard.write(phrase); return { ok: true }; } catch (cause) { return { ok: false, error: cause instanceof Error ? cause.message : 'Cannot write to the system clipboard.' }; } });
+  handle(IPC.audioWaveform, (projectId: string, assetId: string) => runtime.media.waveform(projectId, assetId));
+  handle(IPC.processedAudioWaveform, (request: unknown) => runtime.media.processedWaveform(request));
+  handle(IPC.findAudioSourceTrim, (request: unknown) => runtime.media.findSourceTrim(request));
+  handle(IPC.placeAudioAsset, (request: { projectId: string; assetId: string; startTick: number; trackId?: string }) => {
+    if (!request || typeof request.projectId !== 'string' || typeof request.assetId !== 'string' || !Number.isSafeInteger(request.startTick) || request.startTick < 0) throw new Error('Audio placement requires a project, asset and nonnegative integer tick.');
+    const project = runtime.projects.getProject(request.projectId);
+    if (!project) throw new Error('Project is not open.');
+    if (project.assets[request.assetId]?.mimeType !== 'audio/wav') throw new Error('Arrange PCM/float WAV; compressed audio rendering is unavailable.');
+    if (request.trackId !== undefined && project.tracks[request.trackId]?.kind !== 'audio') throw new Error('Choose an audio track for WAV placement.');
+    return runtime.media.createAudioClip(request.projectId, request.assetId, request.trackId, request.startTick, HUMAN_ACTOR);
+  });
+  handle(IPC.renderProjectMedia, (request: unknown) => runtime.studio.renderProjectMedia(request));
+  handle(IPC.analyzeMix, (projectId: string) => {
+    const project = runtime.projects.getProject(projectId);
+    if (!project) throw new Error('Project is not open.');
+    return runtime.audio.analyzeMix(project);
+  });
+  handle(IPC.bootstrap, () => runtime.projects.snapshot()); handle(IPC.newProject, (options: NewProjectOptions) => runtime.projects.create(options, HUMAN_ACTOR)); handle(IPC.activateProject, (projectId: string) => runtime.projects.activate(projectId)); handle(IPC.applyTransaction, (transaction: ProjectTransaction) => runtime.projects.apply(transaction, HUMAN_ACTOR)); handle(IPC.undo, (projectId?: string) => runtime.projects.undo(projectId, HUMAN_ACTOR)); handle(IPC.redo, (projectId?: string) => runtime.projects.redo(projectId, HUMAN_ACTOR)); handle(IPC.openProjects, openProjects); handle(IPC.saveProject, (projectId?: string) => saveProject(projectId)); handle(IPC.saveProjectAs, (projectId?: string) => saveProject(projectId, true)); handle(IPC.closeProject, closeProject); handle(IPC.acquireHumanLock, (request: HumanLockRequest) => runtime.projects.acquireLock(request)); handle(IPC.refreshHumanLock, (lockId: string) => runtime.projects.refreshLock(lockId)); handle(IPC.holdHumanLock, (lockId: string) => runtime.projects.holdLock(lockId)); handle(IPC.releaseHumanLock, (lockId: string) => runtime.projects.releaseLock(lockId)); handle(IPC.updateSelection, (selection?: TimelineSelection) => runtime.projects.setSelection(selection)); handle(IPC.transport, (action: 'play' | 'record' | 'pause' | 'stop' | 'seek' | 'loop', options?: Parameters<AudioEngineTransport>[1]) => runtime.audio.transport(action, options)); handle(IPC.stopAgents, (projectId?: string) => runtime.studio.stopAgents(projectId));
+  handle(IPC.manageGrooveTemplates, (request: unknown) => runtime.grooveTemplates.manage(request));
+  handle(IPC.manageExportReports, (request: unknown) => runtime.exportReports.manage(request));
+  handle(IPC.inspectRetainedVariant, (request: unknown) => runtime.projects.inspectRetainedVariant(request));
+  handle(IPC.renderActiveVariant, (request: unknown) => runtime.activeVariantRenders.render(request));
+  handle(IPC.manageTrackBounce, (request: unknown) => runtime.trackBounces.manage(request));
+  handle(IPC.manageHumanVariants, (request: unknown) => runtime.projects.manageHumanVariants(request));
+  handle(IPC.engineStatus, () => ({ ...runtime.status(), startsAtLogin: app.getLoginItemSettings().openAtLogin })); handle(IPC.engineStartAtLogin, (enabled: boolean) => { app.setLoginItemSettings({ openAtLogin: enabled, args: ['--headless'] }); return { ...runtime.status(), startsAtLogin: app.getLoginItemSettings().openAtLogin }; }); handle(IPC.agentClientSettings, getAgentClientSettings); handle(IPC.showApplicationMenu, () => { if (mainWindow && !mainWindow.isDestroyed()) Menu.getApplicationMenu()?.popup({ window: mainWindow }); }); handle(IPC.resolveJob, (jobId: string, decision: 'allow-once' | 'allow-session' | 'allow-always' | 'deny') => runtime.projects.resolveJob(jobId, decision)); handle(IPC.cancelJob, (jobId: string) => runtime.studio.cancelJob(jobId)); handle(IPC.importMedia, importMedia); handle(IPC.exportProject, exportProject); handle(IPC.checkpointCreate, (projectId: string, name: string) => runtime.projects.createCheckpoint(projectId, name, HUMAN_ACTOR)); handle(IPC.checkpointRestore, (projectId: string, checkpointId: string) => runtime.projects.restoreCheckpoint(projectId, checkpointId, HUMAN_ACTOR)); handle(IPC.scanPlugins, () => runtime.plugins.scan(undefined, HUMAN_ACTOR)); handle(IPC.installAuthorityPolicy, (policy: AuthorityPolicy) => runtime.authority.install(policy)); handle(IPC.replayTrace, (projectId: string, transactionId: string) => runtime.projects.replayTrace(projectId, transactionId));
 }
 type AudioEngineTransport = EngineRuntime['audio']['transport'];
 
-function createMenu(): void { Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'File', submenu: [{ label: 'New Song', accelerator: 'CmdOrCtrl+N', click: () => mainWindow?.webContents.send(IPC.newProjectRequested, 'song') }, { label: 'New SFX Project', accelerator: 'CmdOrCtrl+Shift+N', click: () => mainWindow?.webContents.send(IPC.newProjectRequested, 'sfx') }, { type: 'separator' }, { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => void openProjects() }, { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => void saveProject() }, { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => void saveProject(undefined, true) }, { type: 'separator' }, { label: 'Close Editor', role: 'close' }, { label: 'Quit AIMuse Engine…', click: () => void requestQuit() }] }, { label: 'Edit', submenu: [{ label: 'Undo', accelerator: 'CmdOrCtrl+Z', click: () => void runtime.projects.undo(undefined, HUMAN_ACTOR) }, { label: 'Redo', accelerator: 'CmdOrCtrl+Shift+Z', click: () => void runtime.projects.redo(undefined, HUMAN_ACTOR) }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] }, { label: 'View', submenu: [{ role: 'reload' }, { role: 'toggleDevTools' }, { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' }] }])); }
+function createMenu(): void { Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'File', submenu: [{ label: 'New Song', accelerator: 'CmdOrCtrl+N', click: () => mainWindow?.webContents.send(IPC.newProjectRequested, 'song') }, { label: 'New SFX Project', accelerator: 'CmdOrCtrl+Shift+N', click: () => mainWindow?.webContents.send(IPC.newProjectRequested, 'sfx') }, { type: 'separator' }, { label: 'Open…', accelerator: 'CmdOrCtrl+O', click: () => void openProjects() }, { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => void saveProject() }, { label: 'Save As…', accelerator: 'CmdOrCtrl+Shift+S', click: () => void saveProject(undefined, true) }, { type: 'separator' }, { label: 'Close Editor', role: 'close' }, { label: 'Quit AIMuse Engine…', click: () => void requestQuit() }] }, { label: 'Edit', submenu: [{ label: 'Undo', accelerator: 'CmdOrCtrl+Z', click: () => void runtime.projects.undo(undefined, HUMAN_ACTOR) }, { label: 'Redo', accelerator: 'CmdOrCtrl+Shift+Z', click: () => void runtime.projects.redo(undefined, HUMAN_ACTOR) }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] }, { label: 'View', submenu: [{ label: 'Reload', accelerator: 'CmdOrCtrl+R', click: () => void mainWindowRecovery?.reload() }, { role: 'toggleDevTools' }, { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' }] }])); }
 
 async function requestQuit(confirmInEditor = true): Promise<void> {
   if (shutdownPending || shutdownComplete) return;
@@ -283,6 +368,7 @@ async function initialize(): Promise<void> {
   const root = app.getAppPath();
   runtime = new EngineRuntime({
     userDataPath: app.getPath('userData'),
+    liveCli: true, disableMcp,
     profileId: profileIdForPath(app.getPath('userData')),
     appVersion: app.getVersion(),
     nativeAudioBinary: app.isPackaged
@@ -328,7 +414,7 @@ async function initialize(): Promise<void> {
 
   await runtime.start();
   const startupMcp = runtime.projects.getMcpInfo();
-  if (headless && !startupMcp.running) {
+  if (headless && !disableMcp && !startupMcp.running) {
     const status = 'mcp-listener-unavailable: MCP listener failed to start; no engine-lifetime connection authority was exported.';
     process.stderr.write(`AIMuse headless startup failed closed: ${status}\n`);
     await runtime.stop();
@@ -337,7 +423,7 @@ async function initialize(): Promise<void> {
     return;
   }
   runtime.projects.on('event', (event) => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.event, event);
+    sendEditorEvent(mainWindow, event);
   });
   registerIpc();
   createMenu();
@@ -361,7 +447,17 @@ async function initialize(): Promise<void> {
   if (!headless) await createWindow();
 }
 
-if (bridgeBootstrap.failed) {
+if (cliMode) {
+  // No single-instance forwarding, editor, network listener or bridge in command mode.
+  const nativeDirectory = app.isPackaged ? join(process.resourcesPath, 'native')
+    : join(app.getAppPath(), 'native', process.platform === 'win32' ? 'build' : `build-${process.platform}-${process.arch}`);
+  void app.whenReady().then(() => runCli(applicationArguments.slice(1), {
+    nativeDirectory, version: app.getVersion(), playbackRenderWorker: join(__dirname, 'playback-render-worker.js'),
+  })).then(code => app.exit(code), error => {
+    process.stderr.write(String(error) + '\n');
+    app.exit(1);
+  });
+} else if (bridgeBootstrap.failed) {
   process.stderr.write('AIMuse MCP bridge rejected an unsafe or malformed local profile boundary.\n');
   app.exit(1);
 } else if (bridgeEntry) {

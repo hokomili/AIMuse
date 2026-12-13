@@ -1,3 +1,4 @@
+import { exclusive, fileWorkers, groupedTests } from './vitest.config.js';
 import { defineConfig } from 'vitest/config';
 import { resolve } from 'node:path';
 
@@ -13,8 +14,12 @@ export default defineConfig({
   },
   test: {
     cache: false,
+    pool: 'forks',
+    isolate: true,
+    maxWorkers: fileWorkers,
+    setupFiles: ['./tests/setup-owned-fixtures.ts'],
     environment: 'node',
-    include: [
+    projects: groupedTests([
       'tests/core/**/*.test.ts',
       'tests/main/**/*.test.ts',
       'tests/renderer/**/*.test.ts',
@@ -23,6 +28,6 @@ export default defineConfig({
       'tests/scripts/platform-test-routing.test.ts',
       'tests/scripts/macos-structure.test.mjs',
       'tests/scripts/macos-coreaudio-smoke.test.mjs',
-    ],
+    ], [...exclusive.filter(glob => glob.startsWith('tests/main/')), 'tests/native/audio-playback-mode-source.test.ts']),
   },
 });

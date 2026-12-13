@@ -104,7 +104,7 @@ describe('owner-private coordinator roots', () => {
     });
     const rejectBroadRoot = (options) => assertOwnerPrivateRoot(options, windowsAclDependencies(async () => ({ protected: false, ownerSid: USER, rules: SAFE_RULES })));
 
-    await expect(start(values, { assertPrivateRoot: rejectBroadRoot, accessPath, spawnProcess, writeManifest })).rejects.toThrow('still inherits access rules');
+    await expect(start(values, { environment: {}, assertPrivateRoot: rejectBroadRoot, accessPath, spawnProcess, writeManifest })).rejects.toThrow('still inherits access rules');
     expect(accessPath).not.toHaveBeenCalled();
     expect(spawnProcess).not.toHaveBeenCalled();
     expect(writeManifest).not.toHaveBeenCalled();
@@ -128,6 +128,9 @@ describe('owner-private coordinator roots', () => {
       'trust-folder': fixture.trusted,
     });
     await start(values, {
+      // This synthetic launcher has no package. A post-package test run supplies
+      // real subject variables to the parent process. Bind only the fixture here.
+      environment: {},
       assertPrivateRoot: async (options) => { order.push('acl'); return assertOwnerPrivateRoot(options, windowsAclDependencies()); },
       accessPath: async () => { order.push('access'); },
       hashExecutable: async () => 'C'.repeat(64),
@@ -142,6 +145,7 @@ describe('owner-private coordinator roots', () => {
       writeOutput: () => undefined,
     });
     expect(order).toEqual(['acl', 'access', 'spawn']);
+    expect(writtenManifest).not.toHaveProperty('packageSubjectManifest');
     expect(createdDirectories).toEqual([
       { path: fixture.profile, options: { recursive: true, mode: 0o700 } },
       { path: privateRoot, options: { recursive: true, mode: 0o700 } },

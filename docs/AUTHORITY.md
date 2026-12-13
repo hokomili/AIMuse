@@ -2,7 +2,11 @@
 
 An external agent has no ambient authority. AIMuse can install one versioned policy for the lifetime of an engine process. Missing policy, expiry, runtime exhaustion, or an operation outside policy produces either an owner-scoped approval job or an explicit refusal—never an implicit grant.
 
-The policy controls:
+The [CLI](CLI.md) uses a new agent identity per connection. Standalone callers can supply a policy file or explicit directory and overwrite grants at launch. A standalone request needing human review is cancelled. A live request stays pending for a person in the app. Neither command input nor a live connection can install a new policy or approve a job.
+
+The live CLI uses a per-launch Unix socket on Mac and a local named pipe on Windows. The app stores a fresh credential in the profile's private `cli-runtime` directory, separately from MCP. Both peers verify challenge responses bound to the profile, process, launch and fresh nonces before exchanging commands. The client never creates a missing profile, repairs permissions, replays a command or falls back to a standalone workspace. The running app controls file access, audio and pending approvals. A client's relative paths are resolved in its own working directory.
+
+The policy controls the following permissions and limits.
 
 - Expiry and maximum runtime.
 - Canonicalized file read roots and write roots.

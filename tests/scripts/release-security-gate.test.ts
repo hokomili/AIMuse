@@ -40,19 +40,26 @@ const rootLock = JSON.parse(readFileSync(resolve('package-lock.json'), 'utf8')) 
 
 describe('release dependency-security gate', () => {
   it('pins the supported Electron runtime and patched build-tool substitutions', () => {
-    expect(rootPackage.devDependencies?.electron).toBe('43.6.0');
+    expect(rootPackage.devDependencies?.electron).toBe('43.9.2');
     expect(rootPackage.overrides).toEqual({
       'extract-zip': 'npm:@electron-internal/extract-zip@1.0.5',
-      tar: '7.5.22',
+      tar: '8.1.7',
       tmp: '0.2.7',
+      '@hono/node-server': '2.1.11',
+      'cross-spawn': '7.1.2',
+      terser: '5.51.4',
+      'readdir-glob': { minimatch: '11.0.12' },
     });
-    expect(rootLock.packages?.['']?.devDependencies?.electron).toBe('43.6.0');
-    expect(rootLock.packages?.['node_modules/electron']?.version).toBe('43.6.0');
+    expect(rootLock.packages?.['']?.devDependencies?.electron).toBe('43.9.2');
+    expect(rootLock.packages?.['node_modules/electron']?.version).toBe('43.9.2');
     expect(rootLock.packages?.['node_modules/extract-zip']).toMatchObject({
       name: '@electron-internal/extract-zip',
       version: '1.0.5',
     });
-    expect(rootLock.packages?.['node_modules/tar']?.version).toBe('7.5.22');
+    expect(rootLock.packages?.['node_modules/tar']?.version).toBe('8.1.7');
+    for (const [name, version] of Object.entries({
+      '@hono/node-server': '2.1.11', hono: '4.13.24', archiver: '8.0.0', 'cross-spawn': '7.1.2', terser: '5.51.4',
+    })) expect(rootLock.packages?.['node_modules/' + name]?.version, name).toBe(version);
     expect(rootLock.packages?.['node_modules/tmp']?.version).toBe('0.2.7');
   });
 
@@ -76,8 +83,9 @@ describe('release dependency-security gate', () => {
       'npm audit --include=prod --include=dev --include=optional --include=peer --audit-level=high',
     );
     expect(rootPackage.scripts?.['audit:release']).toBe('npm run audit:runtime && npm run audit:complete');
-    expect(rootPackage.scripts?.['release:windows']).toContain('npm run audit:release');
-    expect(rootPackage.scripts?.['release:windows']).not.toContain('npm audit --omit=dev');
+    const contract = JSON.parse(readFileSync('scripts/formal-release-contract.json', 'utf8'));
+    const commands = contract.stages.internalRc.map((stage: { command: { name?: string } }) => stage.command.name);
+    expect(commands).toEqual(expect.arrayContaining(['audit:runtime', 'audit:complete']));
   });
 
   it('keeps the existing Forge consumers compatible with each patched substitution', async () => {

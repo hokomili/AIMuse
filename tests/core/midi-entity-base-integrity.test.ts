@@ -241,6 +241,7 @@ describe('nested MIDI EntityBase declared metadata integrity', () => {
 
     const invalidControl = structuredClone(project); const controlClip = invalidControl.clips[midi.id] as MidiClip;
     controlClip.controls[midiControl.id].revision = -1;
+    expect(() => applyProjectTransaction(invalidControl, transaction(invalidControl.id, [{ kind: 'midi.control.update', clipId: midi.id, eventId: midiControl.id, changes: { value: 0.25 } }], REVIEWER), { authenticatedActor: REVIEWER })).toThrow(/invalid entity revision/i);
     expect(() => applyProjectTransaction(invalidControl, transaction(invalidControl.id, [{ kind: 'midi.control.delete', clipId: midi.id, eventId: midiControl.id }], REVIEWER), { authenticatedActor: REVIEWER })).toThrow(/invalid entity revision/i);
 
     const invalidBendOperations: ProjectOperation[] = [

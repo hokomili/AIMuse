@@ -1,0 +1,10 @@
+import type { AIMuseProject } from '@aimuse/core';
+import { CommitNumberInput } from './CommitControls';
+import { audioExportRange, hasExportSelection, type AudioExportOptions, type ExportSelection } from './audio-export-options';
+
+export function AudioExportOptionsPanel({ project, selection, options, onChange }: { project: AIMuseProject; selection?: ExportSelection; options: AudioExportOptions; onChange(options: AudioExportOptions): void }) {
+  const available = hasExportSelection(selection);
+  let detail = 'Full arrangement';
+  try { const range = audioExportRange(project, options, selection); if (range.endTick !== undefined) detail = `Ticks ${range.startTick}–${range.endTick}`; } catch (error) { detail = error instanceof Error ? error.message : String(error); }
+  return <div className="audio-export-options"><strong>Master / stems</strong><label><span>Range</span><select aria-label="Audio export range" value={options.range} onChange={event => onChange({ ...options, range: event.target.value as AudioExportOptions['range'] })}><option value="full">Full arrangement</option><option value="selection" disabled={!available}>{available ? 'Selected time range' : 'Selection unavailable'}</option></select></label><label><span>Tail (s)</span><CommitNumberInput aria-label="Audio export tail seconds" min={0} max={60} step={0.1} value={options.tailSeconds} onCommit={tailSeconds => onChange({ ...options, tailSeconds })} /></label><label><span>Point cues</span><select aria-label="Master WAV point cues" value={options.includeCues ? 'include' : 'omit'} onChange={event => onChange({ ...options, includeCues: event.target.value === 'include' })}><option value="omit">Omit (default)</option><option value="include">Embed in master WAV</option></select></label><small>{detail}</small><small>Master WAV only: point Cue markers include the export tail. Missing WAV labels and ranged cues are reported in the job.</small><small>Tail adds time after the range; later arrangement audio may also play. MIDI, DAWproject and SFX batch use their own ranges.</small></div>;
+}

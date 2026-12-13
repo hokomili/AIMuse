@@ -8,12 +8,38 @@ import {
   captureSourceInputs,
   resolveSubjectManifestPath,
 } from '../../scripts/package-subject.mjs';
-import { verifyPackageSubject } from '../../scripts/package-subject-verifier.mjs';
+import { createPackage, uncache } from '@electron/asar';
+import { inspectRuntimeArchive, verifyPackageSubject } from '../../scripts/package-subject-verifier.mjs';
+import { protectFixtureDirectory } from './protected-fixture.mjs';
 
 const roots = [];
 afterEach(async () => {
   const { rm } = await import('node:fs/promises');
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+it('reads the nested main and preload scripts in a real platform ASAR', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aimuse-archive-'));
+  roots.push(root);
+  const app = join(root, 'app');
+  const build = join(app, '.vite', 'build');
+  await mkdir(build, { recursive: true });
+  const tools = [
+    'aimuse_help', 'export_manage', 'history_manage', 'job_manage', 'media_manage', 'plugin_manage',
+    'project_apply', 'project_manage', 'project_observe', 'session_manage', 'trace_replay', 'transport_manage',
+  ];
+  await writeFile(join(build, 'main-fixture.js'), tools.map(tool => 'registerTool("' + tool + '")').join('\n'));
+  await writeFile(join(build, 'main.js'), '// fixture entry point');
+  await writeFile(join(build, 'playback-render-worker.js'), '// fixture');
+  for (const unsafe of [false, true]) {
+    const archive = join(root, unsafe ? 'unsafe.asar' : 'app.asar');
+    await writeFile(join(build, 'preload.js'), unsafe ? 'mcp:connection' : '// fixture');
+    await createPackage(app, archive);
+    try {
+      if (unsafe) expect(() => inspectRuntimeArchive(archive)).toThrow(/prohibited MCP authority/);
+      else expect(() => inspectRuntimeArchive(archive)).not.toThrow();
+    } finally { uncache(archive); }
+  }
 });
 
 const inputs = {
@@ -61,18 +87,18 @@ describe('frozen package subjects', () => {
     const sibling = join(value.runRoot, 'preflight.json');
     await writeFile(sibling, 'immutable evidence');
     const manifestPath = join(value.runRoot, 'subject', 'package-subject.json');
-    const created = await createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, manifestPath, sourceInputs: inputs, outDirectory: value.outDirectory, inspect: async () => inspection });
+    const created = await createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, manifestPath, sourceInputs: inputs, outDirectory: value.outDirectory, platform: 'darwin', architecture: 'arm64', inspect: async () => inspection });
     expect(created.manifest.inputs).toEqual(inputs);
     expect(created.manifest.subject.files.applicationAsar.sha256).toMatch(/^[A-F\d]{64}$/u);
     expect(created.manifest.subject.identitySha256).toMatch(/^[A-F\d]{64}$/u);
     expect(await readFile(sibling, 'utf8')).toBe('immutable evidence');
-    await expect(createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, manifestPath, sourceInputs: inputs, outDirectory: value.outDirectory, inspect: async () => inspection })).rejects.toThrow(/Refusing to overwrite/u);
+    await expect(createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, manifestPath, sourceInputs: inputs, outDirectory: value.outDirectory, platform: 'darwin', architecture: 'arm64', inspect: async () => inspection })).rejects.toThrow(/Refusing to overwrite/u);
     expect(await readFile(sibling, 'utf8')).toBe('immutable evidence');
   });
 
   it('fails on drift of every frozen component and on manifest-byte drift', async () => {
     const value = await fixture();
-    const created = await createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, sourceInputs: inputs, outDirectory: value.outDirectory, inspect: async () => inspection });
+    const created = await createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, sourceInputs: inputs, outDirectory: value.outDirectory, platform: 'darwin', architecture: 'arm64', inspect: async () => inspection });
     const verifierDependencies = { observeSourceInputs: async () => inputs };
     await expect(verifyPackageSubject({ workspace: value.root, manifestPath: created.manifestPath, expectedManifestSha256: created.manifestSha256, platform: 'darwin', inspect: async () => inspection }, verifierDependencies)).resolves.toMatchObject({ manifestSha256: created.manifestSha256 });
     for (const [role, declared] of Object.entries(created.manifest.subject.files)) {
@@ -161,6 +187,7 @@ describe('frozen package subjects', () => {
   it('independently verifies committed tree inputs without reading ignored files inside that tree', async () => {
     const value = await fixture();
     await chmod(value.runRoot, 0o700);
+    protectFixtureDirectory(value.runRoot);
     execFileSync('git', ['init', '-q'], { cwd: value.root });
     await writeFile(join(value.root, '.gitignore'), '/out/\n/test-results/\n/scripts/local-noise.txt\n');
     await writeFile(join(value.root, 'source.txt'), 'declared');
@@ -177,7 +204,7 @@ describe('frozen package subjects', () => {
     await writeFile(join(value.root, 'scripts', 'local-noise.txt'), 'ignored local metadata');
     if (process.platform !== 'win32') await chmod(join(value.root, 'scripts', 'local-noise.txt'), 0o000);
     const sourceInputs = await captureSourceInputs(value.root);
-    const created = await createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, sourceInputs, outDirectory: value.outDirectory, inspect: async () => inspection });
+    const created = await createPackageSubject({ workspace: value.root, formalRunRoot: value.runRoot, sourceInputs, outDirectory: value.outDirectory, platform: 'darwin', architecture: 'arm64', inspect: async () => inspection });
     await expect(verifyPackageSubject({
       workspace: value.root,
       manifestPath: created.manifestPath,

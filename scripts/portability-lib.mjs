@@ -43,6 +43,7 @@ export function relativeImportCandidates(importer, specifier) {
   const base = posix.normalize(posix.join(posix.dirname(importer), specifier));
   const candidates = [base];
   if (/\.[cm]?jsx?$/u.test(base)) {
+    if (base.endsWith('.mjs')) candidates.push(base.slice(0, -4) + '.mts');
     if (base.endsWith('.js')) candidates.push(`${base.slice(0, -3)}.ts`, `${base.slice(0, -3)}.tsx`);
   } else if (!posix.extname(base)) {
     candidates.push(`${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`, `${base}/index.mjs`);

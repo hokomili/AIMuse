@@ -75,17 +75,26 @@ describe('macOS structural boundary', () => {
     expect(icon).toContain('stroke="#ffffff"');
     expect(workflow).toContain('npm run verify:macos');
     expect(workflow).not.toMatch(/npm run (?:package|make)/u);
+    const commands = [workflow, packageJson.scripts['verify:macos:affected'], packageJson.scripts['verify:macos']];
+    expect(commands.join('\n')).not.toMatch(/test:ui|test:renderer:headless|playwright test|--ui/u);
     expect(packageJson.scripts['verify:macos']).toContain('macos:preflight');
     expect(packageJson.scripts['macos:coreaudio-smoke']).toBe('node scripts/macos-coreaudio-smoke.mjs');
     expect(packageJson.scripts.prepackage).toContain('package-platform-preflight.mjs');
   });
 
-  it('plans separate x64 and universal native outputs without claiming runtime evidence', () => {
+  it('checks the host architecture plan without claiming runtime evidence', () => {
     const plan = (architecture) => {
       const result = spawnSync(process.execPath, [resolve('scripts/native-build.mjs'), 'plan', `--arch=${architecture}`], { encoding: 'utf8', shell: false });
       expect(result.status, result.stderr).toBe(0);
       return JSON.parse(result.stdout);
     };
+    if (process.platform === 'win32') {
+      expect(plan('x64')).toMatchObject({ platform: 'win32', requestedArchitecture: 'x64', cmakeArchitecture: 'x86_64' });
+      const unsupported = spawnSync(process.execPath, [resolve('scripts/native-build.mjs'), 'plan', '--arch=universal'], { encoding: 'utf8', shell: false });
+      expect(unsupported.status).toBe(1);
+      expect(unsupported.stderr).toContain('Native win32 builds support x64');
+      return;
+    }
     expect(plan('x64')).toMatchObject({ platform: 'darwin', requestedArchitecture: 'x64', cmakeArchitecture: 'x86_64' });
     expect(plan('universal')).toMatchObject({ platform: 'darwin', requestedArchitecture: 'universal', cmakeArchitecture: 'arm64;x86_64' });
   });

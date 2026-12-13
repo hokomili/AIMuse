@@ -8,6 +8,7 @@
 #if defined(_WIN32)
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Midi.h>
+#include <winrt/Windows.Foundation.h>
 #include <winrt/base.h>
 #endif
 

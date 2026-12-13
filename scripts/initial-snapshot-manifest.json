@@ -44,7 +44,10 @@
   ],
   "neverTrackRootNames": [
     ".agents",
+    ".claude",
     ".codex",
+    "AGENTS.md",
+    "CLAUDE.md",
     "connection.json",
     "identity-01-target.dat",
     "identity-02-target.dat",

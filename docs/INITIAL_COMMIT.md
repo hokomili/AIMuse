@@ -1,10 +1,10 @@
 # Initial Git snapshot boundary
 
-This document originated before the first Git snapshot. Its descriptions of an uncommitted checkout and proposed first commit are historical, not current repository status or an assignment. The manifest and never-track boundaries below remain applicable. Read the live [AIMuse context](../../Secretary/shared/projects/aimuse.md) for current decisions and work.
+This document originated before the first Git snapshot. Its descriptions of an uncommitted checkout and proposed first commit are historical, not current repository status or an assignment. The manifest and never-track boundaries below remain applicable. Current decisions and work are in the project guide outside this repository (`../AGENTS.md`).
 
 ## Never-track boundary
 
-`.gitignore` anchors local coordination/evidence names at the repository root, including `.codex`, `.agents`, `test-results`, `connection.json`, `rename-visibility.json` and `identity-01-target.dat` through `identity-05-target.dat`. It also excludes credentials, environment/signing secrets, generated native/package outputs, caches and user projects. Those objects are not source and must never be inspected to decide whether they belong in Git.
+`.gitignore` anchors local coordination/evidence names at the repository root, including `.codex`, `.agents`, `.claude`, `AGENTS.md`, `CLAUDE.md`, `test-results`, `connection.json`, `rename-visibility.json` and `identity-01-target.dat` through `identity-05-target.dat`. It also excludes credentials, environment/signing secrets, generated native/package outputs, caches and user projects. Those objects are not source and must never be inspected to decide whether they belong in Git.
 
 `scripts/initial-snapshot-manifest.json` is the machine-readable allowlist. `npm run portability:check` enumerates only its named source/configuration trees and literal files; it never enumerates the repository root. It rejects case/Unicode collisions, Windows-reserved or otherwise non-portable paths, symlinks, overly long paths, case-mismatched relative imports, a missing ignore/attribute contract or a broken Node 24 lock.
 

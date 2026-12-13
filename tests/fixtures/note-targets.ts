@@ -1,0 +1,16 @@
+export const invalidNoteTargets = [
+  ['pitch', '-1'],
+  ['pitch', '128'],
+  ['pitch', '1.5'],
+  ['startTick', '-1'],
+  ['startTick', '1.5'],
+  ['durationTicks', '0'],
+  ['durationTicks', '-1'],
+  ['durationTicks', '1.5'],
+  ['velocity', '-1'],
+  ['velocity', '128'],
+  ['velocity', '63.5'],
+  ['channel', '0'],
+  ['channel', '17'],
+  ['channel', '1.5'],
+] as const;

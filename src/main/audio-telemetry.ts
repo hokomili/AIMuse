@@ -1,3 +1,5 @@
+import type { AudioCallbackTelemetry } from '../common/audio-callback-telemetry';
+
 export interface AudioTelemetryState {
   cpuLoad: number;
   xruns: number;
@@ -19,4 +21,11 @@ export function reconcileNativeAudioTelemetry(
     throw new Error('Native audio service reported an invalid callback overrun count.');
   }
   return { cpuLoad, xruns };
+}
+
+/** Capture only an explicitly reported pair; omitted legacy fields do not become a measured zero. */
+export function captureNativeCallbackTelemetry(native: { cpuLoad?: unknown; xruns?: unknown }): AudioCallbackTelemetry | undefined {
+  if (native.cpuLoad === undefined && native.xruns === undefined) return;
+  const reported = reconcileNativeAudioTelemetry({ cpuLoad: 0, xruns: 0 }, native);
+  return { version: 1, cpuLoad: reported.cpuLoad, deadlineOverruns: reported.xruns };
 }

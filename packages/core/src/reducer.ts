@@ -1,9 +1,29 @@
+import { DeviceSourceReferenceSchema } from './device-source-reference';
+import { assertAudioCompPlaybackCapture, audioCompPlaybackSegments } from './audio-comp-playback';
+import { validTrackBounceOrigin } from './track-bounce-origin';
+import { validActiveVariantRenderOrigin } from './variant-render-origin';
+import { validWavCuePoints, WavCueChangesSchema, WavCuePointSchema } from './wav-cue-points';
+import { validWavSampleLoop } from './wav-sample-loop';
 import { SoundFontInstrumentSchema, SoundFontPresetSchema } from './soundfont-schema';
+import { SamplerInstrumentSchema } from './sampler-schema';
+import { samplerZoneAutomationIssue } from './sampler-zone-automation';
+import { samplerSourceIds } from './sampler-key-zones';
+import { DrumRackInstrumentSchema } from './drum-rack-schema';
+import { DrumSourceReferenceSchema } from './drum-source-reference';
+import { drumPadSourceIds } from './drum-rack-layers';
+import { MidiSemanticOperationSchema } from './midi-semantic-schema';
+import { previewMidiGroove } from './midi-groove';
 import { applyPatches, enablePatches, produceWithPatches, type Patch } from 'immer';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { declaredActorError, declaredEntityBaseError, declaredProjectRootError, isDeclaredId, isDeclaredIsoTimestamp } from './declared-values';
 import { createId, nowIso } from './ids';
+import { ticksToSamples } from './time';
+import { splitMidiContent } from './midi-split';
+import { optionalSynthParameter, SYNTH_AUTOMATION_OPT_IN_RANGES } from './synth-parameters';
+import { SOUNDFONT_GAIN_PARAMETER } from './soundfont-parameters';
+import { optionalSamplerParameter } from './sampler-parameters';
+import { DRUM_RACK_GAIN_PARAMETER } from './drum-rack-parameters';
 import type { ActivityEntry, AIMuseProject, Actor, AutomationLane, AutomationPoint, Checkpoint, Clip, CompSegment, Device, DeviceParameter, EntityBase, GenerationProvenance, Id, Marker, MediaAsset, MidiControlEvent, MidiNote, MidiPitchBendEvent, Send, SidechainRoute, SongSection, TakeLane, TempoEvent, TimeSignatureEvent, Track, Variant } from './model';
 import { TransactionConflictError, type ProjectOperation, type ProjectTransaction } from './operations';
 
@@ -36,6 +56,13 @@ function expectEntity<T extends EntityBase>(value: T | undefined, operationIndex
   return value;
 }
 
+function expectMidiClip(project: AIMuseProject, operation: { clipId: Id; expectedRevision?: number },
+  index: number, error = 'Target is not a MIDI clip.') {
+  const clip = expectEntity(project.clips[operation.clipId], index, 'MIDI clip', operation.expectedRevision);
+  if (clip.kind !== 'midi') conflict(index, error);
+  return clip;
+}
+
 function normalizeNewEntity<T extends EntityBase>(entity: T, actor: Actor, timestamp: string): T {
   return { ...entity, revision: 0, createdAt: timestamp, updatedAt: timestamp, createdBy: actor.id, updatedBy: actor.id };
 }
@@ -54,6 +81,16 @@ function insertAt<T>(values: T[], value: T, index?: number): void {
 function removeFrom<T>(values: T[], value: T): void {
   const index = values.indexOf(value);
   if (index >= 0) values.splice(index, 1);
+}
+
+function expectDestinationOrder(destination: Id[], expected: Id[] | undefined, operationIndex: number, label: 'Track' | 'Device', subject?: EntityBase): void {
+  if (expected === undefined) return;
+  if (!Array.isArray(expected) || expected.length > 100_000 || expected.some(id => typeof id !== 'string' || !id.length || id.length > 240) || new Set(expected).size !== expected.length) conflict(operationIndex, `Expected ${label.toLowerCase()} destination order must be a unique list of at most 100,000 valid IDs.`);
+  if (expected.length !== destination.length || expected.some((id, index) => id !== destination[index])) conflict(operationIndex, `${label} destination order changed. Read the current ${label === 'Track' ? 'hierarchy' : 'device chain'} and retry.`, subject, undefined, true);
+}
+
+function expectTrackDestinationOrder(project: AIMuseProject, parentId: Id | undefined, expected: Id[] | undefined, operationIndex: number, subject?: EntityBase): void {
+  expectDestinationOrder(parentId ? project.tracks[parentId].childTrackIds : project.trackOrder, expected, operationIndex, 'Track', subject);
 }
 
 function assertFinite(value: number, operationIndex: number, label: string, min?: number, max?: number): void {
@@ -106,6 +143,8 @@ function declaredTrackMutableError(track: Track): string | undefined {
   if (typeof track.color !== 'string' || track.color.length > 40) return `Track ${track.id} has an invalid color.`;
   if (!Number.isFinite(track.gainDb) || track.gainDb < -120 || track.gainDb > 24 || !Number.isFinite(track.pan) || track.pan < -1 || track.pan > 1) return `Track ${track.id} has invalid gain or pan.`;
   if ([track.mute, track.solo, track.armed, track.frozen, track.collapsed].some((value) => typeof value !== 'boolean')) return `Track ${track.id} has invalid state flags.`;
+  if (track.compPlaybackEnabled !== undefined && typeof track.compPlaybackEnabled !== 'boolean') return `Track ${track.id} has an invalid comp playback mode.`;
+  if (track.compPlaybackEnabled === true && track.kind !== 'audio') return `Track ${track.id}: comp playback is supported only on audio tracks.`;
   const routing = track.routing;
   if (!routing || typeof routing !== 'object') return `Track ${track.id} has invalid routing values.`;
   if (routing.outputTrackId !== undefined && (typeof routing.outputTrackId !== 'string' || routing.outputTrackId.length < 1 || routing.outputTrackId.length > 240)) return `Track ${track.id} has invalid routing values.`;
@@ -195,6 +234,8 @@ function declaredDeviceError(device: Device): string | undefined {
   if (device.vendor !== undefined && (typeof device.vendor !== 'string' || device.vendor.length > 500)) return `Device ${device.id} has an invalid vendor.`;
   if (device.soundfont !== undefined && (device.format !== 'builtin' || device.builtinKind !== 'soundfont' || !SoundFontInstrumentSchema.safeParse(device.soundfont).success)) return `Device ${device.id} has invalid SoundFont settings.`;
   if (device.builtinKind === 'soundfont' && !device.soundfont) return `Device ${device.id} requires SoundFont settings.`;
+  if (device.sampler !== undefined && (device.format !== 'builtin' || device.builtinKind !== 'sampler' || !SamplerInstrumentSchema.safeParse(device.sampler).success)) return `Device ${device.id} has invalid Sampler settings.`;
+  if (device.drumRack !== undefined && (device.format !== 'builtin' || device.builtinKind !== 'drum-rack' || !DrumRackInstrumentSchema.safeParse(device.drumRack).success)) return `Device ${device.id} has invalid Drum Rack settings.`;
   return declaredDeviceMutableError(device) ?? declaredDeviceParametersError(device);
 }
 
@@ -243,7 +284,11 @@ function declaredMediaAssetError(asset: MediaAsset): string | undefined {
   if (asset.channels !== undefined && (!Number.isInteger(asset.channels) || asset.channels < 1 || asset.channels > 64)) return `Media asset ${asset.id} has invalid audio metadata.`;
   if (asset.durationSamples !== undefined && (!Number.isInteger(asset.durationSamples) || asset.durationSamples < 0)) return `Media asset ${asset.id} has invalid audio metadata.`;
   if (asset.soundfontPresets !== undefined && (asset.kind !== 'soundfont' || !Array.isArray(asset.soundfontPresets) || asset.soundfontPresets.length < 1 || asset.soundfontPresets.length > 16_512 || asset.soundfontPresets.some((preset) => !SoundFontPresetSchema.safeParse(preset).success))) return `Media asset ${asset.id} has invalid SoundFont presets.`;
+  if (!validWavCuePoints(asset)) return `Media asset ${asset.id} has invalid WAV source cue metadata.`;
+  if (!validWavSampleLoop(asset)) return `Media asset ${asset.id} has invalid WAV sample loop metadata.`;
   if (asset.source !== undefined && !['import', 'recording', 'generation', 'render', 'system'].includes(asset.source)) return `Media asset ${asset.id} has an invalid source.`;
+  if (!validTrackBounceOrigin(asset)) return 'Media asset ' + asset.id + ' has invalid captured track bounce origin.';
+  if (!validActiveVariantRenderOrigin(asset)) return 'Media asset ' + asset.id + ' has invalid captured variant render origin.';
   return undefined;
 }
 
@@ -333,9 +378,39 @@ function updateEntity<T extends EntityBase>(entity: T, changes: object, actor: A
   touch(entity, actor, timestamp);
 }
 
+function expectTakeLaneAuthoring(project: AIMuseProject, trackId: Id, expectedTrackRevision: number, expectedLanes: Array<{ laneId: Id; expectedRevision: number; expectedClipIds: Id[] }>, operationIndex: number): TakeLane[] {
+  if (!isDeclaredId(trackId) || !Number.isSafeInteger(expectedTrackRevision) || expectedTrackRevision < 0) conflict(operationIndex, 'Take authoring requires a captured track identity and revision.');
+  const track = expectEntity(project.tracks[trackId], operationIndex, 'Take authoring track', expectedTrackRevision); assertDeclaredEntityBase(track, operationIndex, 'Track');
+  if (track.kind !== 'audio' && track.kind !== 'instrument') conflict(operationIndex, 'Take authoring requires an audio or instrument track.');
+  if (!Array.isArray(expectedLanes) || expectedLanes.length > 100_000 || expectedLanes.some(lane => !lane || !isDeclaredId(lane.laneId) || !Number.isSafeInteger(lane.expectedRevision) || lane.expectedRevision < 0 || !Array.isArray(lane.expectedClipIds) || lane.expectedClipIds.length > 100_000 || lane.expectedClipIds.some(id => !isDeclaredId(id)) || new Set(lane.expectedClipIds).size !== lane.expectedClipIds.length) || new Set(expectedLanes.map(lane => lane.laneId)).size !== expectedLanes.length) conflict(operationIndex, 'Take authoring requires complete unique lane revisions and ordered membership.');
+  const lanes = Object.values(project.takeLanes).filter(lane => lane.trackId === trackId); const guards = new Map(expectedLanes.map(lane => [lane.laneId, lane]));
+  if (lanes.length !== guards.size || lanes.some(lane => !guards.has(lane.id))) conflict(operationIndex, 'Take lane set changed. Observe all current lanes and retry.', track, undefined, true);
+  for (const lane of lanes) { assertDeclaredEntityBase(lane, operationIndex, 'Take lane'); const guard = guards.get(lane.id)!; expectEntity(lane, operationIndex, 'Take lane', guard.expectedRevision); if (!isDeepStrictEqual(lane.clipIds, guard.expectedClipIds)) conflict(operationIndex, 'Take lane membership changed. Observe current members and retry.', lane, undefined, true); }
+  return lanes;
+}
+
 function trackAcceptsClip(track: Track, clip: Clip): boolean {
   if (clip.kind === 'audio') return track.kind === 'audio';
   return track.kind === 'instrument' || track.kind === 'midi';
+}
+
+function assertClipInsertionReferences(project: AIMuseProject, operation: Extract<ProjectOperation, { kind: 'clip.add' }>, operationIndex: number): void {
+  const trackReference = operation.expectedTrackReference;
+  if (trackReference !== undefined) {
+    if (!trackReference || !Number.isSafeInteger(trackReference.revision) || trackReference.revision < 0) conflict(operationIndex, 'Invalid target track reference guard.');
+    const track = expectEntity(project.tracks[operation.clip.trackId], operationIndex, 'Target track', trackReference.revision);
+    assertDeclaredEntityBase(track, operationIndex, 'Target track');
+    if (track.kind !== trackReference.kind || track.createdAt !== trackReference.createdAt || track.createdBy !== trackReference.createdBy) conflict(operationIndex, 'Target track reference changed. Observe the target and retry.');
+  }
+  const assetReference = operation.expectedAssetReference;
+  if (assetReference !== undefined) {
+    if (!assetReference || !Number.isSafeInteger(assetReference.revision) || assetReference.revision < 0) conflict(operationIndex, 'Invalid source asset reference guard.');
+    if (operation.clip.kind !== 'audio') conflict(operationIndex, 'Source asset reference guards require an audio clip.');
+    const asset = expectEntity(project.assets[operation.clip.assetId], operationIndex, 'Source asset', assetReference.revision);
+    assertDeclaredEntityBase(asset, operationIndex, 'Source asset');
+    const fields = ['kind', 'createdAt', 'createdBy', 'sha256', 'byteLength', 'sampleRate', 'channels', 'durationSamples'] as const;
+    if (fields.some(field => asset[field] !== assetReference[field])) conflict(operationIndex, 'Source asset reference changed. Observe the source and retry.');
+  }
 }
 
 function assertDeclaredMidiEntityBases(clip: Extract<Clip, { kind: 'midi' }>, operationIndex: number): void {
@@ -367,9 +442,10 @@ function declaredAutomationLaneError(lane: AutomationLane): string | undefined {
     if (!['gainDb', 'pan'].includes(target.parameter)) return `Automation lane ${lane.id} has an invalid target.`;
   } else if (target.kind === 'device') {
     if (!isDeclaredId(target.deviceId) || typeof target.parameterId !== 'string' || target.parameterId.length < 1 || target.parameterId.length > 500) return `Automation lane ${lane.id} has an invalid target.`;
+    if (target.samplerZoneId !== undefined && (!isDeclaredId(target.samplerZoneId) || target.parameterId !== 'gain' || Object.keys(target).some(key => !['kind', 'deviceId', 'parameterId', 'samplerZoneId'].includes(key)))) return `Automation lane ${lane.id} has an invalid Sampler zone gain target.`;
   } else return `Automation lane ${lane.id} has an invalid target.`;
   if (!lane.points || typeof lane.points !== 'object' || Array.isArray(lane.points)) return `Automation lane ${lane.id} has an invalid point record.`;
-  if (typeof lane.armed !== 'boolean' || typeof lane.visible !== 'boolean') return `Automation lane ${lane.id} has invalid state flags.`;
+  if (typeof lane.armed !== 'boolean' || typeof lane.visible !== 'boolean' || lane.bypassed !== undefined && typeof lane.bypassed !== 'boolean') return `Automation lane ${lane.id} has invalid state flags.`;
   return undefined;
 }
 
@@ -422,10 +498,35 @@ function deleteClip(project: AIMuseProject, clipId: Id, operationIndex: number):
   delete project.clips[clipId];
 }
 
+function expectAutomationDevice(project: AIMuseProject, lane: AutomationLane, expectedRevision: number | undefined, operationIndex: number): void {
+  const zoneIssue = samplerZoneAutomationIssue(project, lane);
+  if (zoneIssue) conflict(operationIndex, zoneIssue);
+  if (expectedRevision === undefined) return;
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) conflict(operationIndex, 'Expected automation device revision must be a nonnegative safe integer.');
+  if (lane.target.kind !== 'device') conflict(operationIndex, 'An expected device revision requires a device automation lane.');
+  const device = expectEntity(project.devices[lane.target.deviceId], operationIndex, 'Automation device', expectedRevision);
+  if (device.trackId !== lane.trackId || !project.tracks[lane.trackId]?.deviceIds.includes(device.id)) conflict(operationIndex, 'The automation device no longer belongs to this track.', device, expectedRevision, true);
+}
+
+function expectSidechainReads(project: AIMuseProject, route: SidechainRoute, expectedDeviceRevision: number | undefined, expectedSourceTrackRevision: number | undefined, operationIndex: number): void {
+  for (const [revision, label] of [[expectedDeviceRevision, 'sidechain device'], [expectedSourceTrackRevision, 'sidechain source track']] as const) {
+    if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) conflict(operationIndex, 'Expected ' + label + ' revision must be a nonnegative safe integer.');
+  }
+  if (expectedDeviceRevision !== undefined) {
+    const device = expectEntity(project.devices[route.destinationDeviceId], operationIndex, 'Sidechain device', expectedDeviceRevision);
+    if (!project.tracks[device.trackId]?.deviceIds.includes(device.id)) conflict(operationIndex, 'The sidechain device no longer belongs to its track.', device, expectedDeviceRevision, true);
+  }
+  if (expectedSourceTrackRevision !== undefined) expectEntity(project.tracks[route.sourceTrackId], operationIndex, 'Sidechain source track', expectedSourceTrackRevision);
+}
+
 function applyOperation(project: AIMuseProject, operation: ProjectOperation, operationIndex: number, transaction: ProjectTransaction, actor: Actor, timestamp: string): void {
   switch (operation.kind) {
     case 'project.rename':
       if (!operation.name.trim() || operation.name.length > 200) conflict(operationIndex, 'Project name must contain 1–200 characters.');
+      if (operation.expectedName !== undefined) {
+        if (typeof operation.expectedName !== 'string' || operation.expectedName.length > 200) conflict(operationIndex, 'Expected project name must contain at most 200 characters.');
+        if (project.name !== operation.expectedName) conflict(operationIndex, 'Project name changed. Read the current name and retry.');
+      }
       project.name = operation.name.trim();
       return;
     case 'project.settings.update': {
@@ -446,6 +547,7 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
         assertDeclaredEntityBase(existing, operationIndex, 'Tempo event');
         project.tempoEvents[existing.id] = { ...normalizeNewEntity(operation.event, actor, timestamp), createdAt: existing.createdAt, createdBy: existing.createdBy, revision: existing.revision + 1 };
       } else {
+        if (operation.expectedRevision !== undefined) conflict(operationIndex, 'Tempo event no longer exists. Read the current tempo map and retry.');
         project.tempoEvents[operation.event.id] = normalizeNewEntity(operation.event, actor, timestamp);
         project.tempoOrder.push(operation.event.id);
       }
@@ -469,6 +571,7 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
         assertDeclaredEntityBase(existing, operationIndex, 'Meter event');
         project.timeSignatureEvents[event.id] = { ...normalizeNewEntity(event, actor, timestamp), createdAt: existing.createdAt, createdBy: existing.createdBy, revision: existing.revision + 1 };
       } else {
+        if (operation.expectedRevision !== undefined) conflict(operationIndex, 'Meter event no longer exists. Read the current meter map and retry.');
         project.timeSignatureEvents[event.id] = normalizeNewEntity(event, actor, timestamp);
         project.timeSignatureOrder.push(event.id);
       }
@@ -539,6 +642,10 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
     }
     case 'lyrics.set':
       if (typeof operation.lyrics !== 'string' || operation.lyrics.length > 200_000) conflict(operationIndex, 'Lyrics must contain at most 200,000 characters.');
+      if (operation.expectedLyrics !== undefined) {
+        if (typeof operation.expectedLyrics !== 'string' || operation.expectedLyrics.length > 200_000) conflict(operationIndex, 'Expected lyrics must contain at most 200,000 characters.');
+        if (project.lyrics !== operation.expectedLyrics) conflict(operationIndex, 'Shared lyrics changed. Read the current lyrics and retry.');
+      }
       project.lyrics = operation.lyrics;
       return;
     case 'track.add': {
@@ -553,6 +660,7 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       const trackError = declaredTrackMutableError(track);
       if (trackError) conflict(operationIndex, trackError);
       assertDeclaredTrackKind(track, operationIndex);
+      expectTrackDestinationOrder(project, operation.parentId, operation.expectedDestinationOrder, operationIndex);
       const next = normalizeNewEntity({ ...track, parentId: operation.parentId, clipIds: [], deviceIds: [], automationLaneIds: [], childTrackIds: [] }, actor, timestamp);
       project.tracks[next.id] = next;
       if (operation.parentId) insertAt(project.tracks[operation.parentId].childTrackIds, next.id, operation.index);
@@ -565,6 +673,13 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       const trackError = declaredTrackMutableError({ ...track, ...operation.changes });
       if (trackError) conflict(operationIndex, trackError);
       assertDeclaredTrackKind(track, operationIndex);
+      if (Object.hasOwn(operation.changes, 'compPlaybackEnabled')) {
+        if (typeof operation.changes.compPlaybackEnabled !== 'boolean') conflict(operationIndex, 'Comp playback mode must be an explicit boolean.');
+        try {
+          assertAudioCompPlaybackCapture(project, track.id, operation.expectedRevision, operation.expectedAudioComp);
+          if (operation.changes.compPlaybackEnabled === true) audioCompPlaybackSegments(project, track.id);
+        } catch (cause) { conflict(operationIndex, cause instanceof Error ? cause.message : String(cause)); }
+      }
       updateEntity(track, operation.changes, actor, timestamp); return;
     }
     case 'track.move': {
@@ -578,6 +693,7 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
         let cursor: Track | undefined = parent;
         while (cursor?.parentId) { if (cursor.parentId === track.id) conflict(operationIndex, 'Folder move would create a cycle.'); cursor = project.tracks[cursor.parentId]; }
       }
+      expectTrackDestinationOrder(project, operation.parentId, operation.expectedDestinationOrder, operationIndex, track);
       assertDeclaredTrackKind(track, operationIndex);
       if (track.parentId) removeFrom(project.tracks[track.parentId]?.childTrackIds ?? [], track.id); else removeFrom(project.trackOrder, track.id);
       track.parentId = operation.parentId;
@@ -610,6 +726,7 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       const clip = operation.clip;
       assertDeclaredEntityBase(clip, operationIndex, 'Clip');
       if (project.clips[clip.id]) conflict(operationIndex, 'Clip ID already exists.');
+      assertClipInsertionReferences(project, operation, operationIndex);
       const track = project.tracks[clip.trackId];
       if (!track || !trackAcceptsClip(track, clip)) conflict(operationIndex, 'Clip type is incompatible with its track.');
       const clipError = declaredClipMutableError(clip);
@@ -625,12 +742,16 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
         next.notes = Object.fromEntries(Object.values(next.notes).map((note) => [note.id, normalizeNewEntity(note, actor, timestamp)]));
         next.controls = Object.fromEntries(Object.values(next.controls).map((event) => [event.id, normalizeNewEntity(event, actor, timestamp)]));
         next.pitchBends = Object.fromEntries(Object.values(next.pitchBends).map((event) => [event.id, normalizeNewEntity(event, actor, timestamp)]));
-      }
+      } else next.warpMarkers = next.warpMarkers.map(marker => normalizeNewEntity(marker, actor, timestamp));
       project.clips[next.id] = next; insertAt(track.clipIds, next.id, operation.index); return;
     }
     case 'clip.update': {
       const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'Clip', operation.expectedRevision);
       assertDeclaredEntityBase(clip, operationIndex, 'Clip');
+      if (operation.expectedAssetRevision !== undefined) {
+        if (clip.kind !== 'audio') conflict(operationIndex, 'Source-asset revision guards require an audio clip.');
+        expectEntity(project.assets[clip.assetId], operationIndex, 'Audio source asset', operation.expectedAssetRevision);
+      }
       const changes = operation.changes as Record<string, unknown>;
       if (changes.startTick !== undefined) assertFinite(Number(changes.startTick), operationIndex, 'Clip start', 0);
       if (changes.durationTicks !== undefined) assertFinite(Number(changes.durationTicks), operationIndex, 'Clip duration', 1);
@@ -695,9 +816,38 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       assertDeclaredClipNumeric(operation.rightClip, operationIndex);
       assertDeclaredClipNumeric({ ...clip, durationTicks: leftDuration }, operationIndex);
       assertDeclaredClipNumeric({ ...operation.rightClip, trackId: clip.trackId, startTick: operation.tick, durationTicks: rightDuration }, operationIndex);
+      if (operation.preserveSource !== undefined && typeof operation.preserveSource !== 'boolean') conflict(operationIndex, 'Preserve-source split must be boolean.');
+      if (operation.preserveMidiState !== undefined && typeof operation.preserveMidiState !== 'boolean') conflict(operationIndex, 'Preserve-MIDI-state split must be boolean.');
+      let rightInput = operation.rightClip;
+      if (operation.preserveMidiState) {
+        if (clip.kind !== 'midi') conflict(operationIndex, 'Preserve-MIDI-state split requires a MIDI clip.');
+        if (clip.loopEnabled) conflict(operationIndex, 'Disable clip looping before splitting MIDI state.');
+        if (leftDuration < clip.fadeIn.durationTicks || rightDuration < clip.fadeOut.durationTicks) conflict(operationIndex, 'Split outside the existing fades, or remove those fades first.');
+        rightInput = { ...clip, id: operation.rightClip.id, name: operation.rightClip.name, color: operation.rightClip.color, fadeIn: { ...clip.fadeIn, durationTicks: 0 } };
+        clip.fadeOut = { ...clip.fadeOut, durationTicks: 0 };
+      }
+      if (operation.preserveSource) {
+        if (clip.kind !== 'audio') conflict(operationIndex, 'Preserve-source split requires an audio clip.');
+        if (clip.loopEnabled || clip.warpMarkers.length || clip.stretchMode !== 'repitch') conflict(operationIndex, 'Split supports unlooped repitch audio without warp markers; disable looping and use repitch first.');
+        if (leftDuration < clip.fadeIn.durationTicks || rightDuration < clip.fadeOut.durationTicks) conflict(operationIndex, 'Split outside the existing fades, or remove those fades first.');
+        const asset = project.assets[clip.assetId]; const rate = asset?.sampleRate;
+        if (asset?.kind !== 'audio' || asset.mimeType !== 'audio/wav' || !rate || !Number.isFinite(rate) || rate < 8000 || rate > 192000) conflict(operationIndex, 'Audio split needs WAV sample-rate metadata; reimport the source.');
+        const sourceEnd = clip.sourceStartSample + clip.sourceDurationSamples;
+        if (!Number.isSafeInteger(sourceEnd) || (asset.durationSamples !== undefined && sourceEnd > asset.durationSamples)) conflict(operationIndex, 'Audio split source range exceeds the recorded source duration.');
+        const frames = ticksToSamples(project, operation.tick) - ticksToSamples(project, clip.startTick);
+        const consumed = Math.round(frames * rate / project.settings.sampleRate * 2 ** (clip.transposeSemitones / 12));
+        if (!Number.isSafeInteger(consumed) || consumed <= 0 || consumed >= clip.sourceDurationSamples) conflict(operationIndex, 'Split inside the audible source, leaving source samples on both sides.');
+        rightInput = { ...clip, id: operation.rightClip.id, name: operation.rightClip.name, color: operation.rightClip.color, sourceStartSample: clip.reverse ? clip.sourceStartSample : clip.sourceStartSample + consumed, sourceDurationSamples: clip.sourceDurationSamples - consumed, fadeIn: { ...clip.fadeIn, durationTicks: 0 } };
+        clip.sourceStartSample = clip.reverse ? sourceEnd - consumed : clip.sourceStartSample;
+        clip.sourceDurationSamples = consumed;
+        clip.fadeOut = { ...clip.fadeOut, durationTicks: 0 };
+      }
       clip.durationTicks = leftDuration; touch(clip, actor, timestamp);
-      const right = normalizeNewEntity({ ...operation.rightClip, trackId: clip.trackId, startTick: operation.tick, durationTicks: rightDuration }, actor, timestamp);
-      if (clip.kind === 'midi' && right.kind === 'midi') {
+      const right = normalizeNewEntity({ ...rightInput, trackId: clip.trackId, startTick: operation.tick, durationTicks: rightDuration }, actor, timestamp);
+      if (clip.kind === 'midi' && right.kind === 'midi' && operation.preserveMidiState) {
+        const parts = splitMidiContent(clip, right.id, leftDuration, actor, timestamp);
+        Object.assign(clip, parts.left); Object.assign(right, parts.right);
+      } else if (clip.kind === 'midi' && right.kind === 'midi') {
         const leftNotes: Record<Id, MidiNote> = {}; const rightNotes: Record<Id, MidiNote> = {};
         for (const note of Object.values(clip.notes)) {
           if (note.startTick < leftDuration) leftNotes[note.id] = note;
@@ -720,6 +870,12 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
         const originalBendOrder = [...clip.pitchBendOrder];
         clip.pitchBends = leftBends; clip.pitchBendOrder = originalBendOrder.filter((id) => leftBends[id]); right.pitchBends = rightBends; right.pitchBendOrder = originalBendOrder.filter((id) => rightBends[id]);
       }
+      if (clip.takeLaneId && right.takeLaneId === clip.takeLaneId) {
+        const lane = project.takeLanes[clip.takeLaneId];
+        if (!lane || lane.trackId !== clip.trackId || lane.clipIds.filter(id => id === clip.id).length !== 1 || lane.clipIds.includes(right.id)) conflict(operationIndex, 'Split requires valid reciprocal same-track take membership and a fresh right member.');
+        assertDeclaredEntityBase(lane, operationIndex, 'Take lane');
+        insertAt(lane.clipIds, right.id, lane.clipIds.indexOf(clip.id) + 1);
+      }
       project.clips[right.id] = right; const track = project.tracks[clip.trackId]; insertAt(track.clipIds, right.id, track.clipIds.indexOf(clip.id) + 1); return;
     }
     case 'clip.delete': expectEntity(project.clips[operation.clipId], operationIndex, 'Clip', operation.expectedRevision); deleteClip(project, operation.clipId, operationIndex); return;
@@ -733,14 +889,65 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
     case 'take-lane.update': {
       const lane = expectEntity(project.takeLanes[operation.laneId], operationIndex, 'Take lane', operation.expectedRevision);
       assertDeclaredEntityBase(lane, operationIndex, 'Take lane');
+      if (operation.expectedTrackId !== undefined && (!isDeclaredId(operation.expectedTrackId) || lane.trackId !== operation.expectedTrackId)) conflict(operationIndex, 'Take lane track identity changed. Observe current state and retry.', lane, operation.expectedRevision, true);
+      if (operation.expectedCreatedAt !== undefined && (!isDeclaredIsoTimestamp(operation.expectedCreatedAt) || lane.createdAt !== operation.expectedCreatedAt)) conflict(operationIndex, 'Take lane creation identity changed. Observe current state and retry.', lane, operation.expectedRevision, true);
       const laneError = declaredTakeLaneMutableError({ ...lane, ...operation.changes });
       if (laneError) conflict(operationIndex, laneError);
       updateEntity(lane, operation.changes, actor, timestamp); return;
     }
+    case 'take-lane.create': {
+      assertDeclaredEntityBase(operation.lane, operationIndex, 'Take lane');
+      expectTakeLaneAuthoring(project, operation.lane.trackId, operation.expectedTrackRevision, operation.expectedLanes, operationIndex);
+      if (project.takeLanes[operation.lane.id] || operation.lane.active !== false || !Array.isArray(operation.lane.clipIds) || operation.lane.clipIds.length) conflict(operationIndex, 'Create requires a fresh empty inactive take lane.');
+      const laneError = declaredTakeLaneMutableError(operation.lane); if (laneError) conflict(operationIndex, laneError);
+      project.takeLanes[operation.lane.id] = normalizeNewEntity(operation.lane, actor, timestamp); return;
+    }
+    case 'take-lane.assign': {
+      const lanes = expectTakeLaneAuthoring(project, operation.trackId, operation.expectedTrackRevision, operation.expectedLanes, operationIndex);
+      if (!isDeclaredId(operation.clipId) || (operation.laneId !== null && !isDeclaredId(operation.laneId)) || !Number.isSafeInteger(operation.expectedClipRevision) || operation.expectedClipRevision < 0 || (operation.expectedTakeLaneId !== null && !isDeclaredId(operation.expectedTakeLaneId))) conflict(operationIndex, 'Take assignment requires a captured clip revision and explicit current/target binding.');
+      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'Take assignment clip', operation.expectedClipRevision); assertDeclaredEntityBase(clip, operationIndex, 'Clip');
+      if (clip.trackId !== operation.trackId || !trackAcceptsClip(project.tracks[operation.trackId], clip)) conflict(operationIndex, 'Take assignment requires one compatible clip on this track.');
+      const current = clip.takeLaneId ?? null;
+      if (current !== operation.expectedTakeLaneId) conflict(operationIndex, 'Clip take binding changed. Observe current state and retry.', clip, undefined, true);
+      const source = current === null ? undefined : lanes.find(lane => lane.id === current); const destination = operation.laneId === null ? undefined : lanes.find(lane => lane.id === operation.laneId);
+      if (operation.laneId !== null && !destination) conflict(operationIndex, 'Destination take lane does not belong to this track.');
+      const memberships = lanes.filter(lane => lane.clipIds.includes(clip.id));
+      if (current === null ? memberships.length !== 0 : !source || memberships.length !== 1 || memberships[0].id !== current || source.clipIds.filter(id => id === clip.id).length !== 1) conflict(operationIndex, 'Clip and take-lane membership must already be reciprocal; observe valid current state.');
+      if (current === operation.laneId) return;
+      if (source) updateEntity(source, { clipIds: source.clipIds.filter(id => id !== clip.id) }, actor, timestamp);
+      if (destination) updateEntity(destination, { clipIds: [...destination.clipIds, clip.id] }, actor, timestamp);
+      updateEntity(clip, { takeLaneId: operation.laneId ?? undefined }, actor, timestamp); if (operation.laneId === null) delete clip.takeLaneId;
+      return;
+    }
+    case 'take-lane.select': {
+      if (!isDeclaredId(operation.trackId) || (operation.laneId !== null && !isDeclaredId(operation.laneId)) || !Number.isSafeInteger(operation.expectedTrackRevision) || operation.expectedTrackRevision < 0) conflict(operationIndex, 'Take selection requires a valid track, explicit lane or None, and captured track revision.');
+      const track = expectEntity(project.tracks[operation.trackId], operationIndex, 'Take selection track', operation.expectedTrackRevision);
+      assertDeclaredEntityBase(track, operationIndex, 'Track');
+      if (track.kind !== 'audio' && track.kind !== 'instrument') conflict(operationIndex, 'Take selection requires an audio or instrument track.');
+      const lanes = Object.values(project.takeLanes).filter(lane => lane.trackId === track.id);
+      const guards = operation.expectedLanes;
+      if (!Array.isArray(guards) || guards.length > 100_000 || guards.some(guard => !guard || !isDeclaredId(guard.laneId) || !Number.isSafeInteger(guard.expectedRevision) || guard.expectedRevision < 0) || new Set(guards.map(guard => guard.laneId)).size !== guards.length) conflict(operationIndex, 'Take selection requires the complete unique lane-ID/revision set.');
+      const expected = new Map(guards.map(guard => [guard.laneId, guard.expectedRevision]));
+      if (expected.size !== lanes.length || lanes.some(lane => !expected.has(lane.id))) conflict(operationIndex, 'Take lane set changed. Observe all current lanes and retry.', track, undefined, true);
+      if (operation.laneId !== null && !lanes.some(lane => lane.id === operation.laneId)) conflict(operationIndex, 'Selected take lane does not belong to this track.');
+      for (const lane of lanes) { assertDeclaredEntityBase(lane, operationIndex, 'Take lane'); expectEntity(lane, operationIndex, 'Take lane', expected.get(lane.id)); }
+      for (const lane of lanes) { const active = lane.id === operation.laneId; if (lane.active !== active) updateEntity(lane, { active }, actor, timestamp); }
+      return;
+    }
     case 'take-lane.delete': {
       const lane = expectEntity(project.takeLanes[operation.laneId], operationIndex, 'Take lane', operation.expectedRevision);
       assertDeclaredEntityBase(lane, operationIndex, 'Take lane');
+      if (operation.expectedTrackId !== undefined && (!isDeclaredId(operation.expectedTrackId) || lane.trackId !== operation.expectedTrackId)) conflict(operationIndex, 'Take lane track identity changed. Observe current state and retry.', lane, operation.expectedRevision, true);
+      if (operation.expectedCreatedAt !== undefined && (!isDeclaredIsoTimestamp(operation.expectedCreatedAt) || lane.createdAt !== operation.expectedCreatedAt)) conflict(operationIndex, 'Take lane creation identity changed. Observe current state and retry.', lane, operation.expectedRevision, true);
       const relatedSegments = Object.entries(project.compSegments).filter(([, segment]) => segment.takeLaneId === lane.id);
+      if (operation.requireEmptyInactive !== undefined) {
+        if (operation.requireEmptyInactive !== true) conflict(operationIndex, 'Empty inactive take removal requires its explicit safety policy.');
+        const laneError = declaredTakeLaneMutableError(lane); if (laneError) conflict(operationIndex, laneError);
+        const track = project.tracks[lane.trackId];
+        if (!track || (track.kind !== 'audio' && track.kind !== 'instrument')) conflict(operationIndex, 'Empty take removal requires an audio/instrument track.');
+        if (lane.active || lane.clipIds.length || Object.values(project.clips).some(clip => clip.takeLaneId === lane.id)) conflict(operationIndex, 'Remove only an empty inactive take lane without clip references.');
+        if (relatedSegments.length) conflict(operationIndex, 'Empty take removal cannot delete comp references.');
+      }
       for (const [, segment] of relatedSegments) assertDeclaredEntityBase(segment, operationIndex, 'Comp segment');
       for (const [, segment] of relatedSegments) {
         const segmentError = declaredCompSegmentError(project, segment);
@@ -754,6 +961,13 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       const segmentError = declaredCompSegmentError(project, operation.segment);
       if (segmentError) conflict(operationIndex, 'Comp segment references an invalid track, take lane, or range.');
       const existing = project.compSegments[operation.segment.id];
+      if (operation.expectedAudioComp !== undefined) {
+        try {
+          assertAudioCompPlaybackCapture(project, operation.segment.trackId, operation.expectedAudioComp.track?.revision, operation.expectedAudioComp);
+          const captured = operation.expectedAudioComp.segments.find(segment => segment.id === operation.segment.id);
+          if (Boolean(existing) !== Boolean(captured) || operation.expectedRevision !== captured?.revision) throw new Error('Comp range target changed. Observe current records before choosing again.');
+        } catch (cause) { conflict(operationIndex, cause instanceof Error ? cause.message : String(cause)); }
+      }
       if (existing) {
         expectEntity(existing, operationIndex, 'Comp segment', operation.expectedRevision);
         assertDeclaredEntityBase(existing, operationIndex, 'Comp segment');
@@ -762,6 +976,10 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
         project.compSegments[existing.id] = { ...normalizeNewEntity(operation.segment, actor, timestamp), createdAt: existing.createdAt, createdBy: existing.createdBy, revision: existing.revision + 1 };
       }
       else project.compSegments[operation.segment.id] = normalizeNewEntity(operation.segment, actor, timestamp);
+      if (operation.expectedAudioComp !== undefined) {
+        try { audioCompPlaybackSegments(project, operation.segment.trackId); }
+        catch (cause) { conflict(operationIndex, cause instanceof Error ? cause.message : String(cause)); }
+      }
       return;
     }
     case 'comp-segment.delete': {
@@ -769,51 +987,67 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       assertDeclaredEntityBase(segment, operationIndex, 'Comp segment');
       const segmentError = declaredCompSegmentError(project, segment);
       if (segmentError) conflict(operationIndex, segmentError);
+      if (operation.expectedAudioComp !== undefined) {
+        try { assertAudioCompPlaybackCapture(project, segment.trackId, operation.expectedAudioComp.track?.revision, operation.expectedAudioComp); }
+        catch (cause) { conflict(operationIndex, cause instanceof Error ? cause.message : String(cause)); }
+      }
       delete project.compSegments[segment.id]; return;
     }
     case 'midi.note.add': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Invalid MIDI note target.');
+      const clip = expectMidiClip(project, operation, operationIndex, 'Invalid MIDI note target.');
       assertDeclaredEntityBase(operation.note, operationIndex, 'MIDI note');
       if (clip.notes[operation.note.id]) conflict(operationIndex, 'Invalid MIDI note target.');
       clip.notes[operation.note.id] = normalizeNewEntity(operation.note, actor, timestamp); clip.noteOrder.push(operation.note.id); touch(clip, actor, timestamp); return;
     }
     case 'midi.note.update': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Target is not a MIDI clip.');
+      const clip = expectMidiClip(project, operation, operationIndex);
       const note = expectEntity(clip.notes[operation.noteId], operationIndex, 'MIDI note'); assertDeclaredEntityBase(note, operationIndex, 'MIDI note'); updateEntity(note, operation.changes, actor, timestamp); touch(clip, actor, timestamp); return;
     }
     case 'midi.note.delete': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Target is not a MIDI clip.'); const note = expectEntity(clip.notes[operation.noteId], operationIndex, 'MIDI note'); assertDeclaredEntityBase(note, operationIndex, 'MIDI note'); delete clip.notes[operation.noteId]; removeFrom(clip.noteOrder, operation.noteId); touch(clip, actor, timestamp); return;
+      const clip = expectMidiClip(project, operation, operationIndex); const note = expectEntity(clip.notes[operation.noteId], operationIndex, 'MIDI note'); assertDeclaredEntityBase(note, operationIndex, 'MIDI note'); delete clip.notes[operation.noteId]; removeFrom(clip.noteOrder, operation.noteId); touch(clip, actor, timestamp); return;
     }
     case 'midi.control.add': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Invalid MIDI control target.'); assertDeclaredEntityBase(operation.event, operationIndex, 'MIDI control'); if (clip.controls[operation.event.id]) conflict(operationIndex, 'Invalid MIDI control target.'); clip.controls[operation.event.id] = normalizeNewEntity(operation.event, actor, timestamp); clip.controlOrder.push(operation.event.id); touch(clip, actor, timestamp); return;
+      const clip = expectMidiClip(project, operation, operationIndex, 'Invalid MIDI control target.'); assertDeclaredEntityBase(operation.event, operationIndex, 'MIDI control'); if (clip.controls[operation.event.id]) conflict(operationIndex, 'Invalid MIDI control target.'); clip.controls[operation.event.id] = normalizeNewEntity(operation.event, actor, timestamp); clip.controlOrder.push(operation.event.id); touch(clip, actor, timestamp); return;
+    }
+    case 'midi.control.update': {
+      const clip = expectMidiClip(project, operation, operationIndex);
+      if (Object.keys(operation.changes).some(key => !['tick', 'controller', 'value', 'channel'].includes(key))) conflict(operationIndex, 'Invalid MIDI control changes.');
+      const event = expectEntity(clip.controls[operation.eventId], operationIndex, 'MIDI control'); assertDeclaredEntityBase(event, operationIndex, 'MIDI control');
+      updateEntity(event, operation.changes, actor, timestamp); touch(clip, actor, timestamp); return;
     }
     case 'midi.control.delete': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Target is not a MIDI clip.'); const event = expectEntity(clip.controls[operation.eventId], operationIndex, 'MIDI control'); assertDeclaredEntityBase(event, operationIndex, 'MIDI control'); delete clip.controls[operation.eventId]; removeFrom(clip.controlOrder, operation.eventId); touch(clip, actor, timestamp); return;
+      const clip = expectMidiClip(project, operation, operationIndex); const event = expectEntity(clip.controls[operation.eventId], operationIndex, 'MIDI control'); assertDeclaredEntityBase(event, operationIndex, 'MIDI control'); delete clip.controls[operation.eventId]; removeFrom(clip.controlOrder, operation.eventId); touch(clip, actor, timestamp); return;
     }
     case 'midi.pitch-bend.add': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Invalid MIDI pitch-bend target.'); assertDeclaredEntityBase(operation.event, operationIndex, 'MIDI pitch bend'); if (clip.pitchBends[operation.event.id]) conflict(operationIndex, 'Invalid MIDI pitch-bend target.'); clip.pitchBends[operation.event.id] = normalizeNewEntity(operation.event, actor, timestamp); clip.pitchBendOrder.push(operation.event.id); touch(clip, actor, timestamp); return;
+      const clip = expectMidiClip(project, operation, operationIndex, 'Invalid MIDI pitch-bend target.'); assertDeclaredEntityBase(operation.event, operationIndex, 'MIDI pitch bend'); if (clip.pitchBends[operation.event.id]) conflict(operationIndex, 'Invalid MIDI pitch-bend target.'); clip.pitchBends[operation.event.id] = normalizeNewEntity(operation.event, actor, timestamp); clip.pitchBendOrder.push(operation.event.id); touch(clip, actor, timestamp); return;
     }
     case 'midi.pitch-bend.update': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Target is not a MIDI clip.'); const event = expectEntity(clip.pitchBends[operation.eventId], operationIndex, 'MIDI pitch bend'); assertDeclaredEntityBase(event, operationIndex, 'MIDI pitch bend'); updateEntity(event, operation.changes, actor, timestamp); touch(clip, actor, timestamp); return;
+      const clip = expectMidiClip(project, operation, operationIndex); const event = expectEntity(clip.pitchBends[operation.eventId], operationIndex, 'MIDI pitch bend'); assertDeclaredEntityBase(event, operationIndex, 'MIDI pitch bend'); updateEntity(event, operation.changes, actor, timestamp); touch(clip, actor, timestamp); return;
     }
     case 'midi.pitch-bend.delete': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Target is not a MIDI clip.'); const event = expectEntity(clip.pitchBends[operation.eventId], operationIndex, 'MIDI pitch bend'); assertDeclaredEntityBase(event, operationIndex, 'MIDI pitch bend'); delete clip.pitchBends[operation.eventId]; removeFrom(clip.pitchBendOrder, operation.eventId); touch(clip, actor, timestamp); return;
+      const clip = expectMidiClip(project, operation, operationIndex); const event = expectEntity(clip.pitchBends[operation.eventId], operationIndex, 'MIDI pitch bend'); assertDeclaredEntityBase(event, operationIndex, 'MIDI pitch bend'); delete clip.pitchBends[operation.eventId]; removeFrom(clip.pitchBendOrder, operation.eventId); touch(clip, actor, timestamp); return;
     }
     case 'midi.semantic': {
-      const clip = expectEntity(project.clips[operation.clipId], operationIndex, 'MIDI clip', operation.expectedRevision);
-      if (clip.kind !== 'midi') conflict(operationIndex, 'Target is not a MIDI clip.');
-      const ids = operation.noteIds?.length ? operation.noteIds : clip.noteOrder;
-      const notes = ids.map((id) => clip.notes[id]).filter(Boolean);
+      const admitted = MidiSemanticOperationSchema.safeParse(operation);
+      if (!admitted.success) conflict(operationIndex, `Invalid MIDI transformation: ${admitted.error.issues[0].message}`);
+      const clip = expectMidiClip(project, operation, operationIndex);
+      const ids = operation.noteIds ?? clip.noteOrder;
+      const notes = ids.map((id) => expectEntity(clip.notes[id], operationIndex, `Selected MIDI note ${id}`));
       for (const note of notes) assertDeclaredEntityBase(note, operationIndex, 'MIDI note');
-      if (operation.action === 'quantize') {
+      const assertTiming = (note: MidiNote) => {
+        if (!Number.isSafeInteger(note.startTick) || note.startTick < 0 || !Number.isSafeInteger(note.durationTicks) || note.durationTicks < 1 || !Number.isSafeInteger(note.startTick + note.durationTicks)) conflict(operationIndex, 'MIDI transformation exceeds safe note timing.');
+      };
+      if (operation.action === 'groove') {
+        let preview: ReturnType<typeof previewMidiGroove>;
+        try { preview = previewMidiGroove(clip, { scope: operation.scope, ...(operation.noteIds === undefined ? {} : { noteIds: operation.noteIds }), gridTicks: operation.gridTicks, grooveOffsetsTicks: operation.grooveOffsetsTicks, strength: operation.strength }); }
+        catch (cause) { conflict(operationIndex, cause instanceof Error ? cause.message : 'Invalid Groove timing pattern.'); }
+        if (!preview.changedCount) conflict(operationIndex, 'Groove leaves every selected note start unchanged. No transaction was created.');
+        if (!Number.isSafeInteger(project.revision + 1)) conflict(operationIndex, 'The Groove project revision budget is unavailable.');
+        for (const row of preview.notes) {
+          if (!row.changed) continue;
+          const note = clip.notes[row.sourceNoteId]; note.startTick = row.proposed.startTick; touch(note, actor, timestamp);
+        }
+      } else if (operation.action === 'quantize') {
         const grid = operation.gridTicks ?? 240; const strength = operation.strength ?? 1; assertFinite(grid, operationIndex, 'Quantize grid', 1); assertFinite(strength, operationIndex, 'Quantize strength', 0, 1);
         for (const note of notes) { note.startTick = Math.max(0, Math.round(note.startTick + (Math.round(note.startTick / grid) * grid - note.startTick) * strength)); touch(note, actor, timestamp); }
       } else if (operation.action === 'humanize') {
@@ -827,16 +1061,18 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       } else if (operation.action === 'duplicate') {
         const offset = Math.round(operation.offsetTicks ?? clip.durationTicks); const additions: MidiNote[] = [];
         for (const note of notes) { const id = `note_${createHash('sha256').update(`${transaction.id}:${operationIndex}:${note.id}`).digest('hex').slice(0, 24)}`; additions.push(normalizeNewEntity({ ...note, id, startTick: note.startTick + offset }, actor, timestamp)); }
-        for (const note of additions) { clip.notes[note.id] = note; clip.noteOrder.push(note.id); }
+        for (const note of additions) { assertTiming(note); clip.notes[note.id] = note; clip.noteOrder.push(note.id); }
       } else {
-        const step = Math.max(1, Math.round(operation.stepTicks ?? 120)); const sorted = [...notes].sort((a, b) => a.pitch - b.pitch || a.startTick - b.startTick); const start = Math.min(...sorted.map((note) => note.startTick));
+        const step = Math.max(1, Math.round(operation.stepTicks ?? 120)); const sorted = [...notes].sort((a, b) => a.pitch - b.pitch || a.startTick - b.startTick); const start = sorted.reduce((earliest, note) => Math.min(earliest, note.startTick), Infinity);
         sorted.forEach((note, index) => { note.startTick = start + index * step; note.durationTicks = Math.min(note.durationTicks, step); touch(note, actor, timestamp); });
       }
+      for (const note of notes) assertTiming(note);
       touch(clip, actor, timestamp); return;
     }
     case 'automation.lane.add': {
       const lane = operation.lane;
       assertDeclaredAutomationLane(lane, operationIndex);
+      expectAutomationDevice(project, lane, operation.expectedDeviceRevision, operationIndex);
       const track = project.tracks[lane.trackId]; if (!track || project.automationLanes[lane.id]) conflict(operationIndex, 'Invalid automation lane.');
       project.automationLanes[lane.id] = normalizeNewEntity({ ...lane, points: Object.fromEntries(Object.values(lane.points).map((point) => [point.id, normalizeNewEntity(point, actor, timestamp)])) }, actor, timestamp); track.automationLaneIds.push(lane.id); return;
     }
@@ -845,31 +1081,96 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
     case 'automation.point.upsert': {
       const lane = expectEntity(project.automationLanes[operation.laneId], operationIndex, 'Automation lane', operation.expectedRevision);
       assertDeclaredAutomationLane(lane, operationIndex);
+      expectAutomationDevice(project, lane, operation.expectedDeviceRevision, operationIndex);
       assertDeclaredAutomationPoint(operation.point, operationIndex);
+      if (lane.target.kind === 'device' && lane.target.samplerZoneId !== undefined) assertFinite(operation.point.value, operationIndex, 'Sampler zone automation value', 0, 1);
       const existing = lane.points[operation.point.id];
-      if (existing) lane.points[existing.id] = { ...normalizeNewEntity(operation.point, actor, timestamp), revision: existing.revision + 1 }; else { lane.points[operation.point.id] = normalizeNewEntity(operation.point, actor, timestamp); lane.pointOrder.push(operation.point.id); }
+      if (existing) lane.points[existing.id] = { ...normalizeNewEntity(operation.point, actor, timestamp), createdAt: existing.createdAt, createdBy: existing.createdBy, revision: existing.revision + 1 }; else { lane.points[operation.point.id] = normalizeNewEntity(operation.point, actor, timestamp); lane.pointOrder.push(operation.point.id); }
       lane.pointOrder.sort((a, b) => lane.points[a].tick - lane.points[b].tick); touch(lane, actor, timestamp); return;
     }
-    case 'automation.point.delete': { const lane = expectEntity(project.automationLanes[operation.laneId], operationIndex, 'Automation lane', operation.expectedRevision); assertDeclaredAutomationLane(lane, operationIndex); expectEntity(lane.points[operation.pointId], operationIndex, 'Automation point'); delete lane.points[operation.pointId]; removeFrom(lane.pointOrder, operation.pointId); touch(lane, actor, timestamp); return; }
+    case 'automation.point.delete': { const lane = expectEntity(project.automationLanes[operation.laneId], operationIndex, 'Automation lane', operation.expectedRevision); assertDeclaredAutomationLane(lane, operationIndex); expectAutomationDevice(project, lane, operation.expectedDeviceRevision, operationIndex); expectEntity(lane.points[operation.pointId], operationIndex, 'Automation point'); delete lane.points[operation.pointId]; removeFrom(lane.pointOrder, operation.pointId); touch(lane, actor, timestamp); return; }
     case 'device.add': {
       const device = operation.device;
       assertDeclaredDevice(device, operationIndex);
       const track = project.tracks[device.trackId]; if (!track || ['folder', 'midi'].includes(track.kind) || project.devices[device.id]) conflict(operationIndex, 'Invalid device target.');
+      expectDestinationOrder(track.deviceIds, operation.expectedDestinationOrder, operationIndex, 'Device');
+      if (operation.expectedSourceDevice !== undefined) {
+        const parsed = DeviceSourceReferenceSchema.safeParse(operation.expectedSourceDevice);
+        if (!parsed.success) conflict(operationIndex, 'Invalid source device reference guard.');
+        const reference = parsed.data;
+        const source = expectEntity(project.devices[reference.deviceId], operationIndex, 'Source device', reference.revision);
+        assertDeclaredDevice(source, operationIndex);
+        if (source.createdAt !== reference.createdAt) conflict(operationIndex, 'Source device creation identity changed. Observe the source before copying settings.', source, reference.revision, true);
+        if (source.trackId !== track.id || track.deviceIds.filter(id => id === source.id).length !== 1) conflict(operationIndex, 'Source device must belong to the destination device chain.', source, reference.revision, true);
+      }
       project.devices[device.id] = normalizeNewEntity(device, actor, timestamp); insertAt(track.deviceIds, device.id, operation.index); return;
     }
     case 'device.update': {
       const device = expectEntity(project.devices[operation.deviceId], operationIndex, 'Device', operation.expectedRevision);
-      assertDeclaredDevice({ ...device, ...operation.changes }, operationIndex);
+      if (operation.expectedDeviceCreatedAt !== undefined && (!isDeclaredIsoTimestamp(operation.expectedDeviceCreatedAt) || device.createdAt !== operation.expectedDeviceCreatedAt)) conflict(operationIndex, 'Device creation identity changed. Observe the device and retry.', device, operation.expectedRevision, true);
+      const nextDevice = { ...device, ...operation.changes };
+      if (operation.expectedAssetRevision !== undefined) {
+        if (nextDevice.format !== 'builtin' || nextDevice.builtinKind !== 'sampler' || !nextDevice.sampler) conflict(operationIndex, 'Source-asset revision guards require a configured Sampler.');
+        expectEntity(project.assets[nextDevice.sampler.assetId], operationIndex, 'Sampler source asset', operation.expectedAssetRevision);
+      }
+      if (operation.expectedSamplerSource !== undefined) {
+        const guard = operation.expectedSamplerSource, reference = guard?.reference;
+        if (!guard || !isDeclaredId(guard.assetId) || !reference || !Number.isSafeInteger(reference.revision) || reference.revision < 0) conflict(operationIndex, 'Invalid Sampler source reference guard.');
+        if (nextDevice.format !== 'builtin' || nextDevice.builtinKind !== 'sampler' || !nextDevice.sampler || !SamplerInstrumentSchema.safeParse(nextDevice.sampler).success || !samplerSourceIds(nextDevice.sampler).includes(guard.assetId)) conflict(operationIndex, 'Sampler source reference must be bound by the effective configured Sampler.');
+        const asset = expectEntity(project.assets[guard.assetId], operationIndex, 'Sampler source asset', reference.revision); assertDeclaredEntityBase(asset, operationIndex, 'Sampler source asset');
+        const fields = ['kind', 'createdAt', 'createdBy', 'sha256', 'byteLength', 'sampleRate', 'channels', 'durationSamples'] as const;
+        if (fields.some(field => asset[field] !== reference[field])) conflict(operationIndex, 'Sampler source asset reference changed. Observe the source and retry.', asset, reference.revision, true);
+      }
+      if (operation.expectedDrumSource !== undefined) {
+        const parsed = DrumSourceReferenceSchema.safeParse(operation.expectedDrumSource);
+        if (!parsed.success) conflict(operationIndex, 'Invalid Drum Rack source reference guard.');
+        const { assetId, reference } = parsed.data;
+        if (nextDevice.format !== 'builtin' || nextDevice.builtinKind !== 'drum-rack' || !nextDevice.drumRack || !DrumRackInstrumentSchema.safeParse(nextDevice.drumRack).success || !nextDevice.drumRack.pads.some(pad => drumPadSourceIds(pad).includes(assetId))) conflict(operationIndex, 'Drum Rack source reference must be bound by the effective configured rack.');
+        const asset = expectEntity(project.assets[assetId], operationIndex, 'Drum Rack source asset', reference.revision); assertDeclaredEntityBase(asset, operationIndex, 'Drum Rack source asset');
+        if (!['audio', 'audition'].includes(asset.kind) || !['audio/wav', 'audio/x-wav', 'audio/wave'].includes(asset.mimeType?.toLowerCase() ?? '')) conflict(operationIndex, 'Drum Rack source reference requires an available audio or audition WAV.');
+        const fields = ['kind', 'createdAt', 'createdBy', 'sha256', 'byteLength', 'sampleRate', 'channels', 'durationSamples'] as const;
+        if (fields.some(field => asset[field] !== reference[field])) conflict(operationIndex, 'Drum Rack source asset reference changed. Observe the source and retry.', asset, reference.revision, true);
+      }
+      assertDeclaredDevice(nextDevice, operationIndex);
       updateEntity(device, operation.changes, actor, timestamp); return;
     }
     case 'device.move': {
       const device = expectEntity(project.devices[operation.deviceId], operationIndex, 'Device', operation.expectedRevision); assertDeclaredDevice(device, operationIndex); const track = project.tracks[operation.trackId]; if (!track || ['folder', 'midi'].includes(track.kind)) conflict(operationIndex, 'Invalid device target.');
+      expectDestinationOrder(track.deviceIds, operation.expectedDestinationOrder, operationIndex, 'Device', device);
       removeFrom(project.tracks[device.trackId].deviceIds, device.id); device.trackId = track.id; insertAt(track.deviceIds, device.id, operation.index); touch(device, actor, timestamp); return;
     }
     case 'device.parameter.set': {
-      const device = expectEntity(project.devices[operation.deviceId], operationIndex, 'Device', operation.expectedRevision); assertDeclaredDevice(device, operationIndex); const parameter = device.parameters[operation.parameterId]; if (!parameter) conflict(operationIndex, 'Device parameter does not exist.');
+      const device = expectEntity(project.devices[operation.deviceId], operationIndex, 'Device', operation.expectedRevision); assertDeclaredDevice(device, operationIndex);
+      if (operation.enableAutomation !== undefined && (operation.enableAutomation !== true || device.format !== 'builtin' || device.builtinKind !== 'subtractive-synth' || !Object.hasOwn(SYNTH_AUTOMATION_OPT_IN_RANGES, operation.parameterId))) conflict(operationIndex, 'Automation opt-in supports only Muse Synth attack, decay, sustain, release, waveform and oscillator 2 waveform/mix/tuning.');
+      if (device.format === 'builtin' && device.builtinKind === 'subtractive-synth') {
+        if (['waveform', 'oscillator2Waveform'].includes(operation.parameterId) && (!Number.isInteger(operation.value) || operation.value < 0 || operation.value > 2)) conflict(operationIndex, `Muse Synth ${operation.parameterId} must be 0 (sine), 1 (saw) or 2 (square).`);
+        const fallback = optionalSynthParameter(operation.parameterId);
+        if (fallback) {
+          assertFinite(operation.value, operationIndex, `Muse Synth ${operation.parameterId}`, fallback.min, fallback.max);
+          // Materialize only the edited default, retaining narrower authored ranges.
+          device.parameters[operation.parameterId] ??= fallback;
+        }
+      }
+      if (device.format === 'builtin' && device.builtinKind === 'soundfont' && operation.parameterId === 'gain') {
+        assertFinite(operation.value, operationIndex, 'SoundFont gain', SOUNDFONT_GAIN_PARAMETER.min, SOUNDFONT_GAIN_PARAMETER.max);
+        device.parameters.gain ??= { ...SOUNDFONT_GAIN_PARAMETER };
+      }
+      if (device.format === 'builtin' && device.builtinKind === 'sampler') {
+        const fallback = optionalSamplerParameter(operation.parameterId);
+        if (fallback) { assertFinite(operation.value, operationIndex, `Sampler ${operation.parameterId}`, fallback.min, fallback.max); device.parameters[operation.parameterId] ??= fallback; }
+      }
+      if (device.format === 'builtin' && device.builtinKind === 'drum-rack' && operation.parameterId === 'gain') {
+        assertFinite(operation.value, operationIndex, 'Drum Rack gain', DRUM_RACK_GAIN_PARAMETER.min, DRUM_RACK_GAIN_PARAMETER.max);
+        device.parameters.gain ??= { ...DRUM_RACK_GAIN_PARAMETER };
+      }
+      const parameter = device.parameters[operation.parameterId]; if (!parameter) conflict(operationIndex, 'Device parameter does not exist.');
       const parameterError = declaredDeviceParameterError(operation.parameterId, parameter, device.id);
       if (parameterError) conflict(operationIndex, parameterError);
+      if (operation.enableAutomation) {
+        const [min, max] = SYNTH_AUTOMATION_OPT_IN_RANGES[operation.parameterId as keyof typeof SYNTH_AUTOMATION_OPT_IN_RANGES];
+        if (parameter.min < min || parameter.max > max) conflict(operationIndex, `Muse Synth automation descriptor exceeds supported ${operation.parameterId.startsWith('oscillator2') ? 'oscillator 2' : operation.parameterId === 'waveform' ? 'waveform' : 'envelope'} bounds.`);
+        parameter.automatable = true;
+      }
       assertFinite(operation.value, operationIndex, 'Parameter value', parameter.min, parameter.max); parameter.value = operation.value; touch(device, actor, timestamp); return;
     }
     case 'device.delete': {
@@ -891,6 +1192,7 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       const sendError = declaredSendValueError(send);
       if (sendError) conflict(operationIndex, sendError);
       const existing = project.sends[send.id];
+      if (!existing && operation.expectedRevision !== undefined) conflict(operationIndex, 'Send no longer exists. Read the current sends and retry.');
       if (existing) { expectEntity(existing, operationIndex, 'Send', operation.expectedRevision); assertDeclaredEntityBase(existing, operationIndex, 'Send'); project.sends[existing.id] = { ...normalizeNewEntity(send, actor, timestamp), createdAt: existing.createdAt, createdBy: existing.createdBy, revision: existing.revision + 1 }; } else project.sends[send.id] = normalizeNewEntity(send, actor, timestamp); return;
     }
     case 'send.delete': { const send = expectEntity(project.sends[operation.sendId], operationIndex, 'Send', operation.expectedRevision); assertDeclaredEntityBase(send, operationIndex, 'Send'); delete project.sends[send.id]; return; }
@@ -901,21 +1203,48 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       const routeError = declaredSidechainValueError(route);
       if (routeError) conflict(operationIndex, routeError);
       const existing = project.sidechains[route.id];
+      if (!existing && operation.expectedRevision !== undefined) conflict(operationIndex, 'Sidechain no longer exists. Read the current routes and retry.');
+      expectSidechainReads(project, route, operation.expectedDeviceRevision, operation.expectedSourceTrackRevision, operationIndex);
       if (existing) { expectEntity(existing, operationIndex, 'Sidechain', operation.expectedRevision); assertDeclaredEntityBase(existing, operationIndex, 'Sidechain'); project.sidechains[existing.id] = { ...normalizeNewEntity(route, actor, timestamp), createdAt: existing.createdAt, createdBy: existing.createdBy, revision: existing.revision + 1 }; } else project.sidechains[route.id] = normalizeNewEntity(route, actor, timestamp); return;
     }
-    case 'sidechain.delete': { const route = expectEntity(project.sidechains[operation.routeId], operationIndex, 'Sidechain', operation.expectedRevision); assertDeclaredEntityBase(route, operationIndex, 'Sidechain'); delete project.sidechains[route.id]; return; }
+    case 'sidechain.delete': { const route = expectEntity(project.sidechains[operation.routeId], operationIndex, 'Sidechain', operation.expectedRevision); assertDeclaredEntityBase(route, operationIndex, 'Sidechain'); expectSidechainReads(project, route, operation.expectedDeviceRevision, undefined, operationIndex); delete project.sidechains[route.id]; return; }
     case 'asset.add': {
       const asset = operation.asset;
       assertDeclaredEntityBase(asset, operationIndex, 'Media asset');
       if (project.assets[asset.id]) conflict(operationIndex, 'Asset ID already exists.');
       const assetError = declaredMediaAssetError(asset);
       if (assetError) conflict(operationIndex, assetError);
+      // Descriptive origin never grants authority; fresh registration also retains its owner read guard.
+      if (asset.renderOrigin && (asset.renderOrigin.subject.owner.projectId !== project.id || asset.renderOrigin.subject.owner.createdAt !== project.createdAt || asset.renderOrigin.subject.owner.revision !== project.revision || asset.renderOrigin.subject.owner.name !== project.name)) conflict(operationIndex, 'The captured render owner changed before asset registration.');
+      if (asset.trackBounceOrigin) {
+        const subject = asset.trackBounceOrigin.subject, source = Object.hasOwn(project.tracks, subject.source.id) ? project.tracks[subject.source.id] : undefined;
+        if (subject.owner.projectId !== project.id || subject.owner.createdAt !== project.createdAt || subject.owner.revision !== project.revision || subject.owner.name !== project.name
+          || !source || source.id !== subject.source.id || source.createdAt !== subject.source.createdAt || source.createdBy !== subject.source.createdBy
+          || source.revision !== subject.source.revision || source.name !== subject.source.name || source.kind !== subject.source.kind) conflict(operationIndex, 'The captured bounce owner or source changed before asset registration.');
+      }
       project.assets[asset.id] = normalizeNewEntity(asset, actor, timestamp); return;
+    }
+    case 'asset.cue.update': {
+      const asset = expectEntity(project.assets[operation.assetId], operationIndex, 'Asset', operation.expectedRevision);
+      assertDeclaredEntityBase(asset, operationIndex, 'Media asset');
+      const storedError = declaredMediaAssetError(asset);
+      if (storedError) conflict(operationIndex, storedError);
+      const changes = WavCueChangesSchema.safeParse(operation.changes);
+      if (!WavCuePointSchema.shape.id.safeParse(operation.cueId).success || !changes.success) conflict(operationIndex, 'Project source cue changes must use a whole frame and a printable label, or null to remove the label.');
+      const cue = asset.sampleCues?.find(point => point.id === operation.cueId);
+      if (!cue) conflict(operationIndex, 'Project source cue no longer exists. Choose a current cue.');
+      const updated = { ...cue, ...(changes.data.frame !== undefined ? { frame: changes.data.frame } : {}) };
+      if (changes.data.label === null) delete updated.label;
+      else if (changes.data.label !== undefined) updated.label = changes.data.label;
+      const sampleCues = asset.sampleCues!.map(point => point.id === cue.id ? updated : point);
+      const changedError = declaredMediaAssetError({ ...asset, sampleCues });
+      if (changedError) conflict(operationIndex, changedError);
+      asset.sampleCues = sampleCues; touch(asset, actor, timestamp); return;
     }
     case 'asset.delete': {
       const asset = expectEntity(project.assets[operation.assetId], operationIndex, 'Asset', operation.expectedRevision);
       assertDeclaredEntityBase(asset, operationIndex, 'Media asset');
-      if (Object.values(project.clips).some((clip) => clip.kind === 'audio' && clip.assetId === asset.id) || Object.values(project.devices).some((device) => device.stateAssetId === asset.id || device.soundfont?.assetId === asset.id) || Object.values(project.checkpoints).some((checkpoint) => checkpoint.snapshotAssetId === asset.id) || Object.values(project.provenance).some((entry) => entry.assetId === asset.id || entry.referenceAssetIds.includes(asset.id)) || Object.values(project.variants).some((variant) => variant.snapshotAssetId === asset.id)) conflict(operationIndex, 'Asset is still referenced.');
+      if (Object.values(project.clips).some((clip) => clip.kind === 'audio' && clip.assetId === asset.id) || Object.values(project.devices).some((device) => device.stateAssetId === asset.id || device.soundfont?.assetId === asset.id || (device.sampler && samplerSourceIds(device.sampler).includes(asset.id)) || device.drumRack?.pads.some(pad => drumPadSourceIds(pad).includes(asset.id))) || Object.values(project.checkpoints).some((checkpoint) => checkpoint.snapshotAssetId === asset.id) || Object.values(project.provenance).some((entry) => entry.assetId === asset.id || entry.referenceAssetIds.includes(asset.id)) || Object.values(project.variants).some((variant) => variant.snapshotAssetId === asset.id)) conflict(operationIndex, 'Asset is still referenced.');
       delete project.assets[asset.id]; return;
     }
     case 'provenance.register': {
@@ -968,9 +1297,26 @@ function applyOperation(project: AIMuseProject, operation: ProjectOperation, ope
       if (!project.checkpoints[value.baseCheckpointId] || (value.snapshotAssetId && !project.assets[value.snapshotAssetId])) conflict(operationIndex, 'Invalid variant.');
       project.variants[value.id] = normalizeNewEntity(value, actor, timestamp); return;
     }
+    case 'variant.delete': {
+      if (!isDeclaredId(operation.variantId) || !Number.isInteger(operation.expectedRevision) || operation.expectedRevision < 0 || !isDeclaredIsoTimestamp(operation.expectedCreatedAt) || !['merged', 'discarded'].includes(operation.expectedStatus) || operation.retention !== 'preserve-snapshots') conflict(operationIndex, 'Variant removal requires observed revision, creation identity, inactive status and snapshot retention.');
+      if (transaction.operations.length !== 1) conflict(operationIndex, 'Variant removal must be a standalone transaction.');
+      const value = expectEntity(Object.hasOwn(project.variants, operation.variantId) ? project.variants[operation.variantId] : undefined, operationIndex, 'Variant', operation.expectedRevision);
+      assertDeclaredEntityBase(value, operationIndex, 'Variant');
+      const variantError = declaredVariantMutableError(value);
+      if (variantError) conflict(operationIndex, variantError);
+      if (value.id !== operation.variantId) conflict(operationIndex, 'Variant removal target identity is invalid.');
+      if (value.createdAt !== operation.expectedCreatedAt) conflict(operationIndex, 'Variant creation identity changed. Observe current state and retry.', value, operation.expectedRevision, true);
+      if (value.status === 'active') conflict(operationIndex, 'Only merged or discarded variants can be removed.', value, operation.expectedRevision);
+      if (value.status !== operation.expectedStatus) conflict(operationIndex, 'Variant status changed. Observe current state and retry.', value, operation.expectedRevision, true);
+      const checkpoint = project.checkpoints[value.baseCheckpointId];
+      if (!checkpoint || !project.assets[checkpoint.snapshotAssetId] || (value.snapshotAssetId !== undefined && !project.assets[value.snapshotAssetId])) conflict(operationIndex, 'Variant retained snapshots are unavailable.', value, operation.expectedRevision);
+      delete project.variants[operation.variantId]; return;
+    }
     case 'variant.update': {
       const value = expectEntity(project.variants[operation.variantId], operationIndex, 'Variant', operation.expectedRevision);
       assertDeclaredEntityBase(value, operationIndex, 'Variant');
+      if (operation.expectedCreatedAt !== undefined && (!isDeclaredIsoTimestamp(operation.expectedCreatedAt) || value.createdAt !== operation.expectedCreatedAt)) conflict(operationIndex, 'Variant creation identity changed. Observe current state and retry.', value, operation.expectedRevision, true);
+      if (operation.expectedStatus !== undefined && (!['active', 'merged', 'discarded'].includes(operation.expectedStatus) || value.status !== operation.expectedStatus)) conflict(operationIndex, 'Variant status changed. Observe current state and retry.', value, operation.expectedRevision, true);
       const variantError = declaredVariantMutableError({ ...value, ...operation.changes });
       if (variantError) conflict(operationIndex, variantError);
       if (operation.changes.snapshotAssetId && !project.assets[operation.changes.snapshotAssetId]) conflict(operationIndex, 'Variant snapshot media does not exist.');
@@ -1098,7 +1444,8 @@ export function validateProjectIntegrity(project: AIMuseProject): void {
     }
     if (clip.kind === 'midi') {
       const validateOrder = (order: Id[], values: Record<Id, EntityBase>, label: string): void => {
-        if (new Set(order).size !== order.length || order.some((id) => !values[id]) || Object.entries(values).some(([id, value]) => !order.includes(id) || value.id !== id)) throw new Error(`MIDI clip ${clip.id} has an invalid ${label} order.`);
+        const ids = new Set(order);
+        if (ids.size !== order.length || order.some((id) => !values[id]) || Object.entries(values).some(([id, value]) => !ids.has(id) || value.id !== id)) throw new Error(`MIDI clip ${clip.id} has an invalid ${label} order.`);
       };
       validateOrder(clip.noteOrder, clip.notes, 'note'); validateOrder(clip.controlOrder, clip.controls, 'control'); validateOrder(clip.pitchBendOrder, clip.pitchBends, 'pitch-bend');
       for (const note of Object.values(clip.notes)) {
@@ -1153,6 +1500,8 @@ export function validateProjectIntegrity(project: AIMuseProject): void {
     if (!track || !track.deviceIds.includes(device.id)) throw new Error(`Device ${device.id} is orphaned.`);
     if (track.kind === 'folder' || track.kind === 'midi') throw new Error(`Device ${device.id} is assigned to an unsupported track kind.`);
     if (device.soundfont?.source === 'asset' && project.assets[device.soundfont.assetId!]?.kind !== 'soundfont') throw new Error(`Device ${device.id} references missing SoundFont media.`);
+    if (device.sampler && samplerSourceIds(device.sampler).some(id => !['audio', 'audition'].includes(project.assets[id]?.kind ?? ''))) throw new Error(`Device ${device.id} references missing Sampler audio media.`);
+    if (device.drumRack?.pads.some(pad => drumPadSourceIds(pad).some(id => !['audio', 'audition'].includes(project.assets[id]?.kind ?? '')))) throw new Error(`Device ${device.id} references missing Drum Rack audio media.`);
     if (device.stateAssetId && !project.assets[device.stateAssetId]) throw new Error(`Device ${device.id} references missing state media.`);
   }
   for (const lane of Object.values(project.automationLanes)) {
@@ -1171,6 +1520,8 @@ export function validateProjectIntegrity(project: AIMuseProject): void {
     const track = project.tracks[lane.trackId];
     if (!track || !track.automationLaneIds.includes(lane.id)) throw new Error(`Automation lane ${lane.id} is orphaned.`);
     if (lane.target.kind === 'device' && !project.devices[lane.target.deviceId]) throw new Error(`Automation lane ${lane.id} targets a missing device.`);
+    const zoneIssue = samplerZoneAutomationIssue(project, lane);
+    if (zoneIssue) throw new Error(`${lane.id}: ${zoneIssue}`);
     if (new Set(lane.pointOrder).size !== lane.pointOrder.length || lane.pointOrder.some((id) => !lane.points[id]) || Object.keys(lane.points).some((id) => !lane.pointOrder.includes(id))) throw new Error(`Automation lane ${lane.id} has an invalid point order.`);
   }
   for (const send of Object.values(project.sends)) {
@@ -1238,6 +1589,49 @@ export function validateProjectIntegrity(project: AIMuseProject): void {
   }
 }
 
+// A point-only gesture can contain hundreds of operations. Run the same
+// sequential guards and stable sorts on a private copy of the lane, then
+// commit individual point and order patches for actor-scoped undo.
+function applyPointGroup(project: AIMuseProject, draft: AIMuseProject, transaction: ProjectTransaction, actor: Actor, timestamp: string): boolean {
+  const { operations } = transaction;
+  const first = operations[0];
+  if (operations.length < 2 || (first.kind !== 'automation.point.upsert' && first.kind !== 'automation.point.delete')) return false;
+  const { laneId } = first;
+  if (!Object.hasOwn(project.automationLanes, laneId)) return false;
+  const original = project.automationLanes[laneId];
+  if (!original?.points || !Array.isArray(original.pointOrder)) return false;
+  for (const operation of operations) {
+    if ((operation.kind !== 'automation.point.upsert' && operation.kind !== 'automation.point.delete') || operation.laneId !== laneId) return false;
+    const id = operation.kind === 'automation.point.delete' ? operation.pointId : operation.point?.id;
+    if (!isDeclaredId(id) || Object.hasOwn(Object.prototype, id)) return false;
+    const existing = original.points[id];
+    if (existing && existing.id !== id) return false;
+  }
+  // Upsert replaces the complete point. Delete only changes its dictionary
+  // entry and order. No other lane, track or device is written by either.
+  const working = { ...original, points: { ...original.points }, pointOrder: [...original.pointOrder] };
+  const local = { ...project, automationLanes: { ...project.automationLanes, [laneId]: working } };
+  operations.forEach((operation, index) => applyOperation(local, operation, index, transaction, actor, timestamp));
+
+  const target = draft.automationLanes[laneId];
+  // Preserve dictionary insertion order even for a delete followed by a
+  // reinsert. Serialized snapshots participate in later comparison guards.
+  for (const operation of operations) {
+    if (operation.kind === 'automation.point.delete') delete target.points[operation.pointId];
+    else if (operation.kind === 'automation.point.upsert' && Object.hasOwn(working.points, operation.point.id)) {
+      target.points[operation.point.id] = working.points[operation.point.id];
+    }
+  }
+  working.pointOrder.forEach((id, index) => {
+    if (original.pointOrder[index] !== id) target.pointOrder[index] = id;
+  });
+  target.pointOrder.length = working.pointOrder.length;
+  target.revision = working.revision;
+  target.updatedBy = working.updatedBy;
+  target.updatedAt = working.updatedAt;
+  return true;
+}
+
 export function applyProjectTransaction(project: AIMuseProject, transaction: ProjectTransaction, options: ReducerOptions = {}): ReducerResult {
   if (transaction.projectId !== project.id) throw new Error('Transaction targets a different project.');
   const maxOperations = options.maxOperations ?? 512;
@@ -1246,7 +1640,9 @@ export function applyProjectTransaction(project: AIMuseProject, transaction: Pro
   const timestamp = nowIso();
   const normalized: ProjectTransaction = { ...structuredClone(transaction), actor, createdAt: timestamp };
   const [next, patches, inversePatches] = produceWithPatches(project, (draft) => {
-    normalized.operations.forEach((operation, index) => applyOperation(draft as AIMuseProject, operation, index, normalized, actor, timestamp));
+    if (!applyPointGroup(project, draft as AIMuseProject, normalized, actor, timestamp)) {
+      normalized.operations.forEach((operation, index) => applyOperation(draft as AIMuseProject, operation, index, normalized, actor, timestamp));
+    }
     draft.revision += 1; draft.updatedAt = timestamp; draft.dirty = true;
     draft.activity.push({ id: createId('activity'), actor, transactionId: normalized.id, label: normalized.label, status: 'committed', createdAt: timestamp, revision: draft.revision });
     trimRecentActivity(draft.activity);
@@ -1280,18 +1676,33 @@ function valueAt(root: unknown, path: ReadonlyArray<string | number>): { exists:
 
 function patchPathKey(path: ReadonlyArray<string | number>): string { return JSON.stringify(path); }
 
+// History advances update metadata; whole-entity guards still compare content and creation identity.
+function historyValuesEqual(actual: unknown, expected: unknown): boolean {
+  if (isDeepStrictEqual(actual, expected)) return true;
+  if (!actual || !expected || typeof actual !== 'object' || typeof expected !== 'object') return false;
+  const prototype = Object.getPrototypeOf(actual);
+  if (prototype !== Object.getPrototypeOf(expected) || (prototype !== Object.prototype && prototype !== null && !Array.isArray(actual))) return false;
+  if (Array.isArray(actual) && (!Array.isArray(expected) || actual.length !== expected.length)) return false;
+  const entity = isEntity(actual) && isEntity(expected)
+    && !declaredEntityBaseError(actual, 'History entity') && !declaredEntityBaseError(expected, 'History entity');
+  const contentKeys = (value: object) => Object.keys(value).filter(key => !entity || !HISTORY_ENTITY_METADATA.has(key));
+  const actualKeys = contentKeys(actual); const expectedKeys = contentKeys(expected);
+  return actualKeys.length === expectedKeys.length && actualKeys.every(key => Object.prototype.hasOwnProperty.call(expected, key)
+    && historyValuesEqual((actual as Record<string, unknown>)[key], (expected as Record<string, unknown>)[key]));
+}
+
 function selectHistoryPatch(working: AIMuseProject, patch: Patch, expected: Patch): Patch | undefined {
   const found = valueAt(working, expected.path);
   if (expected.op === 'remove') {
     if (Array.isArray(found.parent) && patch.op === 'add') {
-      if (found.parent.some((value) => isDeepStrictEqual(value, patch.value))) return undefined;
+      if (found.parent.some((value) => historyValuesEqual(value, patch.value))) return undefined;
       return { ...patch, path: [...patch.path.slice(0, -1), Math.min(Number(patch.path.at(-1)), found.parent.length)] };
     }
     return found.exists ? undefined : patch;
   }
-  if (found.exists && isDeepStrictEqual(found.value, expected.value)) return patch;
+  if (found.exists && historyValuesEqual(found.value, expected.value)) return patch;
   if (Array.isArray(found.parent)) {
-    const index = found.parent.findIndex((value) => isDeepStrictEqual(value, expected.value));
+    const index = found.parent.findIndex((value) => historyValuesEqual(value, expected.value));
     if (index >= 0) return { ...patch, path: [...patch.path.slice(0, -1), index] };
   }
   return undefined;

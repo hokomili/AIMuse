@@ -52,10 +52,16 @@ async function runQaSession(command: string, manifest: string): Promise<{ status
 
 const runQaSessionAsync = runQaSession;
 
+const healthFixtureToken = 'fixture-only-health-check';
 async function withHealthServer<T>(body: Record<string, unknown>, callback: (mcpUrl: string, requests: string[]) => Promise<T>): Promise<T> {
   const requests: string[] = [];
   const server = createServer((request, response) => {
     requests.push(request.url ?? '');
+    if (request.headers.authorization !== 'Bearer ' + healthFixtureToken) {
+      response.writeHead(401);
+      response.end();
+      return;
+    }
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify(body));
   });
@@ -101,7 +107,7 @@ async function identityFixture(runRoot: string, mcpUrl: string, manifestOverride
   const connection = join(runRoot, 'connection.json');
   const manifest = join(runRoot, 'session.json');
   const manifestValue = await manifestFor(runRoot, connection, { exeSha256: await currentExecutableHash(), mcpUrl, ...manifestOverrides });
-  const connectionValue = { version: 1, pid: manifestValue.pid, url: manifestValue.mcpUrl, profileId: manifestValue.profileId, ...connectionOverrides };
+  const connectionValue = { version: 1, token: healthFixtureToken, pid: manifestValue.pid, url: manifestValue.mcpUrl, profileId: manifestValue.profileId, ...connectionOverrides };
   const manifestText = JSON.stringify(manifestValue);
   const connectionText = JSON.stringify(connectionValue);
   await writeFile(manifest, manifestText);

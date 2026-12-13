@@ -1,6 +1,6 @@
 import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AGENT_CLIENTS, buildAgentClientSetup } from '../../src/common/agent-clients';
 import {
@@ -13,7 +13,7 @@ import {
   type McpBridgeFilesystem,
 } from '../../src/main/mcp-bridge-entry';
 
-const targetProfilePath = '/Users/example/Library/Application Support/AIMuse';
+const targetProfilePath = resolve('/Users/example/Library/Application Support/AIMuse');
 const launch = buildMcpBridgeLaunch({
   executablePath: '/Applications/AIMuse.app/Contents/MacOS/AIMuse',
   appPath: '/Applications/AIMuse.app/Contents/Resources/app.asar',
@@ -64,7 +64,9 @@ describe('one-time MCP bridge client setup', () => {
         electronUserDataPath: mcpBridgeElectronUserDataPath(fixture.target),
       });
       expect(entry?.electronUserDataIdentity.canonicalPath).not.toBe(entry?.targetIdentity.canonicalPath);
-      expect((await stat(entry!.electronUserDataPath)).mode & 0o077).toBe(0);
+      const directory = await stat(entry!.electronUserDataPath);
+      expect(directory.isDirectory()).toBe(true);
+      if (process.platform !== 'win32') expect(directory.mode & 0o077).toBe(0);
       expect(() => resolveMcpBridgeEntry([
         '--mcp-bridge',
         `--mcp-target-profile=${fixture.target}`,
@@ -76,11 +78,11 @@ describe('one-time MCP bridge client setup', () => {
     } finally { await rm(fixture.root, { force: true, recursive: true }); }
   });
 
-  it('rejects the reviewer-reproduced POSIX symlink from the deterministic bridge directory to the target', async () => {
+  it('rejects a directory alias from the deterministic bridge directory to the target', async () => {
     const fixture = await profileFixture();
     try {
       const bridge = mcpBridgeElectronUserDataPath(fixture.target);
-      await symlink(fixture.target, bridge, 'dir');
+      await symlink(fixture.target, bridge, process.platform === 'win32' ? 'junction' : 'dir');
       expect(await realpath(bridge)).toBe(await realpath(fixture.target));
       expect(() => resolveMcpBridgeEntry(fixtureLaunch(fixture.target).args)).toThrow(/symbolic link|alias/u);
     } finally { await rm(fixture.root, { force: true, recursive: true }); }
@@ -90,7 +92,7 @@ describe('one-time MCP bridge client setup', () => {
     const fixture = await profileFixture();
     try {
       const bridge = mcpBridgeElectronUserDataPath(fixture.target);
-      await symlink(fixture.target, bridge, 'dir');
+      await symlink(fixture.target, bridge, process.platform === 'win32' ? 'junction' : 'dir');
       const events: string[] = [];
       const app = {
         disableHardwareAcceleration: () => events.push('hardware-disabled'),
@@ -165,9 +167,10 @@ describe('one-time MCP bridge client setup', () => {
         setName: () => events.push('name-isolated'),
         setPath: (_name: string, path: string) => { installedPath = path; events.push('path-installed'); },
       } as unknown as Parameters<typeof installMcpBridgeEntry>[1];
-      const entry = installMcpBridgeEntry(fixtureLaunch(fixture.target).args, app, { platform: 'darwin' });
+      const platform = process.platform === 'win32' ? 'win32' : 'darwin';
+      const entry = installMcpBridgeEntry(fixtureLaunch(fixture.target).args, app, { platform });
       expect(entry?.electronUserDataPath).toBe(installedPath);
-      expect(events).toEqual(['hardware-disabled', 'activation-prohibited', 'name-isolated', 'path-installed']);
+      expect(events).toEqual(['hardware-disabled', ...(platform === 'darwin' ? ['activation-prohibited'] : []), 'name-isolated', 'path-installed']);
 
       const source = await readFile(new URL('../../src/main/main.ts', import.meta.url), 'utf8');
       expect(source).toContain('bootstrapMcpBridgeEntry(applicationArguments, app)');

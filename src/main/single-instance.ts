@@ -24,6 +24,17 @@ function nullableFlag(arguments_: string[], name: string): string | null | undef
   return value === '' ? null : value;
 }
 
+/** The shared headless engine serves CLI sessions unless a caller requests MCP.
+ * Existing compatibility and release drivers explicitly request a connection file. */
+export function shouldStartMcp(args: string[]): boolean {
+  const requested = args.includes('--with-mcp') || args.some(arg => arg.startsWith('--write-mcp-connection='));
+  if (args.includes('--no-mcp')) {
+    if (requested) throw new Error('Conflicting MCP startup options.');
+    return false;
+  }
+  return requested || !args.includes('--headless');
+}
+
 export function parseStartupRequest(arguments_: string[]): SingleInstanceRequest {
   const command: SingleInstanceCommand = arguments_.includes('--quit-engine') ? 'quit-engine' : arguments_.includes('--headless') ? 'headless' : 'show';
   const instanceId = command === 'quit-engine'

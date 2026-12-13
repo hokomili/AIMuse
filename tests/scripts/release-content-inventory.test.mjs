@@ -18,9 +18,11 @@ describe('release content-tree inventory', () => {
     await mkdir(external, { recursive: true });
     await writeFile(join(tree, 'tool', 'lib', 'cli.js'), 'implementation\n');
     await writeFile(join(external, 'package.json'), '{"name":"@aimuse/core"}\n');
-    await symlink('../tool/lib/cli.js', join(tree, '.bin', 'tool'));
+    if (process.platform === 'win32') await symlink(join(tree, 'tool', 'lib'), join(tree, '.bin', 'tool'), 'junction');
+    else await symlink('../tool/lib/cli.js', join(tree, '.bin', 'tool'));
     await mkdir(join(tree, '@aimuse'), { recursive: true });
-    await symlink('../../packages/core', join(tree, '@aimuse', 'core'));
+    if (process.platform === 'win32') await symlink(external, join(tree, '@aimuse', 'core'), 'junction');
+    else await symlink('../../packages/core', join(tree, '@aimuse', 'core'));
 
     const first = await inventoryContentTree({ role: 'installedDependencies', root: tree, allowedExternalRoots: [external] });
     const second = await inventoryContentTree({ role: 'installedDependencies', root: tree, allowedExternalRoots: [external] });
@@ -44,7 +46,8 @@ describe('release content-tree inventory', () => {
     await mkdir(tree);
     await mkdir(outside);
     await writeFile(join(outside, 'loader.js'), 'unbound\n');
-    await symlink('../outside/loader.js', join(tree, 'loader.js'));
+    if (process.platform === 'win32') await symlink(join(workspace, 'outside'), join(tree, 'loader.js'), 'junction');
+    else await symlink('../outside/loader.js', join(tree, 'loader.js'));
     await expect(inventoryContentTree({ role: 'tooling', root: tree })).rejects.toThrow(/unbound symbolic link/u);
   });
 });

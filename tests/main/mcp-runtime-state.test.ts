@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, symlink } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertPrivateWindowsAcl,
   clearMcpRuntimeState,
@@ -22,6 +22,7 @@ describe('private engine-scoped MCP run-state', () => {
   afterEach(async () => {
     if (root) await rm(root, { recursive: true, force: true });
     root = undefined;
+    vi.unstubAllEnvs();
   });
 
   async function createRoot(): Promise<string> {
@@ -60,6 +61,20 @@ describe('private engine-scoped MCP run-state', () => {
     await expect(access(mcpRuntimeStateLocation(userData).path)).rejects.toThrow();
   });
 
+  it.runIf(process.platform === 'win32')('ignores incompatible inherited PowerShell modules when checking private ACLs', async () => {
+    const userData = await createRoot();
+    const modules = join(userData, 'foreign-modules');
+    const security = join(modules, 'Microsoft.PowerShell.Security');
+    await mkdir(security, { recursive: true });
+    await writeFile(join(security, 'Microsoft.PowerShell.Security.psd1'), "@{ RootModule = 'incompatible.psm1'; ModuleVersion = '1.0.0'; FunctionsToExport = @('Get-Acl') }");
+    await writeFile(join(security, 'incompatible.psm1'), "throw 'Foreign PowerShell module must not load'");
+    vi.stubEnv('PSModulePath', modules);
+    const expected = state(0x35);
+    await expect(publishMcpRuntimeState(userData, expected)).resolves.toEqual(expected);
+    await expect(readMcpRuntimeState(userData, PROFILE_ID)).resolves.toEqual(expected);
+    await expect(clearMcpRuntimeState(userData, expected)).resolves.toBe(true);
+  }, 20_000);
+
   it('does not let stale cleanup unlink a replacement engine authority', async () => {
     const userData = await createRoot();
     const first = state(0x32);
@@ -83,7 +98,7 @@ describe('private engine-scoped MCP run-state', () => {
     const userData = await createRoot();
     const linkedTarget = join(userData, 'linked-target');
     await mkdir(linkedTarget);
-    await symlink(linkedTarget, mcpRuntimeStateLocation(userData).root);
+    await symlink(linkedTarget, mcpRuntimeStateLocation(userData).root, process.platform === 'win32' ? 'junction' : 'dir');
     await expect(prepareMcpRuntimeStateRoot(userData)).rejects.toThrow(/real directory/u);
 
     await rm(mcpRuntimeStateLocation(userData).root);

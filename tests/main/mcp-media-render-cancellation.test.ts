@@ -4,8 +4,8 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 import {
-  createId, createTrack, HUMAN_ACTOR, nowIso,
-  type Actor, type AsyncJob, type ProjectTransaction,
+  createId, createTrack, entityBase, HUMAN_ACTOR, nowIso,
+  type Actor, type AsyncJob, type ProjectTransaction, type SfxDeliverable,
 } from '@aimuse/core';
 import { AudioEngineController } from '../../src/main/audio-engine';
 import { AuthorityManager } from '../../src/main/authority-manager';
@@ -133,6 +133,95 @@ describe('headless MCP media render-job cancellation', () => {
     throw new Error(`Timed out waiting for render job ${jobId}.`);
   }
 
+  it('discovers and fairly admits an authenticated processed SFX preview with owner-only attributed output', async () => {
+    const project = projects.getActiveProject()!;
+    const deliverable: SfxDeliverable = { ...entityBase('sfx'), name: 'MCP loop', startTick: 0, endTick: 960, targetLufs: -18, seamlessLoop: true, tailMilliseconds: 0, loopStartSample: 200, loopEndSample: 1000, variantCount: 2, variation: { seed: 7, pitchRangeSemitones: 2, gainRangeDb: 1, timingRangeMilliseconds: 1 }, tags: [], namingTemplate: '{name}-{index}', exportFormat: 'wav' };
+    expect(await projects.apply({ id: createId('tx'), clientOperationId: createId('sfx'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Add MCP SFX fixture', createdAt: nowIso(), operations: [{ kind: 'sfx-deliverable.add', deliverable }], checkpointPolicy: 'none' }, HUMAN_ACTOR)).toMatchObject({ status: 'committed' });
+    vi.spyOn(audio, 'render').mockImplementation(async (_project, destination) => { await mkdir(dirname(destination), { recursive: true }); await writeFile(destination, wav); return { destination, durationSamples: 2048, warnings: [] }; });
+    const native = vi.spyOn(audio, 'start'); const token = Buffer.alloc(32, 0x47).toString('base64url'); const started = await host.start(token);
+    const owner = await createClient(started.url, token, 'SFX preview owner'); const joined = await owner.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'SFX Preview Owner', projectId: project.id });
+    const listed = await owner.rpc<{ tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> }>('tools/list', {}); expect(listed.tools.find(tool => tool.name === 'media_manage')!.inputSchema.properties.sfx).toBeDefined();
+    const { jobId } = await owner.callTool<{ jobId: string }>('media_manage', { action: 'audition', projectId: project.id, sfx: { deliverableId: deliverable.id, expectedRevision: 0, variantIndex: 2 } });
+    const job = await waitForJob(jobId, value => value.status === 'completed'); const assetId = (job.result as { assetId: string }).assetId;
+    expect(job).toMatchObject({ ownerActorId: joined.actor.id, result: { sfxProcessing: 'completed', renderSubject: { sfx: { deliverable: { id: deliverable.id, revision: 0 }, variantIndex: 2 } } } }); expect(projects.getProject(project.id)!.assets[assetId]).toMatchObject({ createdBy: joined.actor.id, durationSamples: 800, sampleLoop: { startFrame: 0, endFrame: 800 } });
+    const foreign = await createClient(started.url, token, 'SFX preview foreign'); await foreign.callTool('session_manage', { action: 'join', name: 'SFX Preview Foreign' }); await expect(foreign.callTool('job_manage', { action: 'inspect', jobId })).resolves.toEqual({ error: 'job_not_found' }); expect(native).not.toHaveBeenCalled();
+  });
+
+  it('renders a human project range into attributed project media without opening MCP or inserting a clip', async () => {
+    const project = projects.getActiveProject()!;
+    const initialClips = structuredClone(project.clips);
+    const nativeStart = vi.spyOn(audio, 'start');
+    const render = vi.spyOn(audio, 'render').mockImplementation(async (_project, destination) => {
+      await mkdir(dirname(destination), { recursive: true }); await writeFile(destination, wav);
+      return { destination, durationSamples: 2_048, warnings: ['Injected render warning.'] };
+    });
+    const { jobId } = host.renderProjectMedia({ projectId: project.id, startTick: 960, endTick: 3840 });
+    const job = await waitForJob(jobId, value => value.status === 'completed');
+    expect(job).toMatchObject({ ownerActorId: HUMAN_ACTOR.id, projectId: project.id, kind: 'render', cancellable: false, result: { action: 'audition', renderSubject: { projectId: project.id, projectName: project.name, revision: project.revision, startTick: 960, endTick: 3840 }, warnings: ['Injected render warning.'] } });
+    expect(render).toHaveBeenCalledWith(expect.objectContaining({ id: project.id }), expect.any(String), 960, 3840, undefined);
+    const assetId = (job.result as { assetId: string }).assetId; const current = projects.getProject(project.id)!;
+    expect(current.assets[assetId]).toMatchObject({ kind: 'audition', mimeType: 'audio/wav', source: 'render', storage: 'managed-cache', createdBy: HUMAN_ACTOR.id, updatedBy: HUMAN_ACTOR.id, byteLength: wav.length });
+    expect(projects.getAssetSource(project.id, assetId)).toBe(current.assets[assetId].externalPath);
+    expect(current.clips).toEqual(initialClips); expect(nativeStart).not.toHaveBeenCalled();
+  });
+
+  it('keeps the captured render subject and asset revision name after the project changes during rendering', async () => {
+    const project = projects.getActiveProject()!; let release!: () => void;
+    const gate = new Promise<void>(resolvePromise => { release = resolvePromise; });
+    const render = vi.spyOn(audio, 'render').mockImplementation(async (_project, destination) => {
+      await gate; await mkdir(dirname(destination), { recursive: true }); await writeFile(destination, wav);
+      return { destination, durationSamples: 2_048, warnings: [] };
+    });
+    const { jobId } = host.renderProjectMedia({ projectId: project.id, startTick: 480, endTick: 1920 });
+    const subject = { projectId: project.id, projectName: project.name, revision: project.revision, startTick: 480, endTick: 1920 };
+    expect(projects.getJob(jobId)).toMatchObject({ status: 'running', result: { renderSubject: subject } });
+    const renamed = await projects.apply({ id: createId('tx'), clientOperationId: createId('peer-rename'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Peer name while rendering', createdAt: nowIso(), operations: [{ kind: 'project.rename', name: 'Newer live project title' }], checkpointPolicy: 'none' }, HUMAN_ACTOR);
+    expect(renamed.status).toBe('committed'); expect(projects.getProject(project.id)!.revision).toBeGreaterThan(project.revision); release();
+    const job = await waitForJob(jobId, value => value.status === 'completed'); expect(job).toMatchObject({ result: { action: 'audition', renderSubject: subject } });
+    expect(render.mock.calls[0][0]).toMatchObject({ name: project.name, revision: project.revision });
+    const assetId = (job.result as { assetId: string }).assetId; const current = projects.getProject(project.id)!;
+    expect(current.name).toBe('Newer live project title'); expect(current.assets[assetId].name).toMatch(new RegExp('^Audition r' + project.revision + ' '));
+  });
+
+  it('keeps the original subject on a late render failure after a project change', async () => {
+    const project = projects.getActiveProject()!; let release!: () => void;
+    const gate = new Promise<void>(resolvePromise => { release = resolvePromise; });
+    vi.spyOn(audio, 'render').mockImplementation(async () => { await gate; throw new Error('Injected subject render failure.'); });
+    const { jobId } = host.renderProjectMedia({ projectId: project.id });
+    await projects.apply({ id: createId('tx'), clientOperationId: createId('peer-failed-render'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Peer name during failed render', createdAt: nowIso(), operations: [{ kind: 'project.rename', name: 'Current failure title' }], checkpointPolicy: 'none' }, HUMAN_ACTOR);
+    release(); const job = await waitForJob(jobId, value => value.status === 'failed');
+    expect(job).toMatchObject({ result: { action: 'audition', renderSubject: { projectId: project.id, projectName: project.name, revision: project.revision, startTick: 0 }, partial: { cache: 'may-be-partial', project: 'unchanged' } }, error: { message: 'Injected subject render failure.' } });
+    expect(projects.getProject(project.id)!.name).toBe('Current failure title');
+  });
+
+  it.each([
+    null, {}, { projectId: '' }, { projectId: 'missing-project' },
+    { projectId: 'CURRENT', startTick: 0 }, { projectId: 'CURRENT', endTick: 960 },
+    { projectId: 'CURRENT', startTick: -1, endTick: 960 }, { projectId: 'CURRENT', startTick: 960, endTick: 960 },
+    { projectId: 'CURRENT', startTick: 0.5, endTick: 960 }, { projectId: 'CURRENT', startTick: 0, endTick: Number.POSITIVE_INFINITY },
+    { projectId: 'CURRENT', startTick: 0, endTick: Number.MAX_SAFE_INTEGER + 1 },
+    { projectId: 'CURRENT', actor: HUMAN_ACTOR }, { projectId: 'CURRENT', destination: '/unrequested/output.wav' }, { projectId: 'CURRENT', trackIds: [] },
+  ])('rejects a malformed or unavailable human render subject before job/render effects (%#)', request => {
+    const render = vi.spyOn(audio, 'render'); const upsert = vi.spyOn(projects, 'upsertJob');
+    const value = request && { ...request, ...('projectId' in request && request.projectId === 'CURRENT' ? { projectId: projects.getActiveProject()!.id } : {}) };
+    expect(() => host.renderProjectMedia(value)).toThrow(); expect(render).not.toHaveBeenCalled(); expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it('retains human cancellation while a controlled render completes late', async () => {
+    const project = projects.getActiveProject()!; let release!: () => void;
+    const gate = new Promise<void>(resolvePromise => { release = resolvePromise; });
+    vi.spyOn(audio, 'render').mockImplementation(async (_project, destination) => {
+      await gate; await mkdir(dirname(destination), { recursive: true }); await writeFile(destination, wav);
+      return { destination, durationSamples: 2_048, warnings: [] };
+    });
+    const { jobId } = host.renderProjectMedia({ projectId: project.id });
+    expect(projects.getJob(jobId)).toMatchObject({ ownerActorId: HUMAN_ACTOR.id, status: 'running' });
+    projects.cancelJob(jobId); release();
+    const job = await waitForJob(jobId, value => value.status === 'cancelled' && value.cancellable === false);
+    expect(job).toMatchObject({ status: 'cancelled', result: { action: 'audition', renderSubject: { projectId: project.id, projectName: project.name, revision: project.revision, startTick: 0 }, partial: { cache: 'retained', project: 'unchanged' } } });
+    expect(job.error).toBeUndefined(); expect(projects.getProject(project.id)).toEqual(project);
+  });
+
   it('keeps cancellation terminal when an audition render succeeds or fails late and retains only possible cache output', async () => {
     const audioStart = vi.spyOn(audio, 'start');
     const token = Buffer.alloc(32, 0x34).toString('base64url');
@@ -241,8 +330,12 @@ describe('headless MCP media render-job cancellation', () => {
     const clipGate = new Promise<void>((resolvePromise) => { releaseClipCommit = resolvePromise; });
     const applySpy = vi.spyOn(projects, 'apply').mockImplementation(async (transaction, actor, skipCheckpoint) => {
       if (block === 'asset' && transaction.label === 'Consolidate audio') { assetCommitStarted(); await assetGate; }
-      if (block === 'clip' && transaction.label.startsWith('Place ')) { clipCommitStarted(); await clipGate; }
       return originalApply(transaction, actor, skipCheckpoint);
+    });
+    const originalDerived = projects.applyDerived.bind(projects);
+    vi.spyOn(projects, 'applyDerived').mockImplementation(async (...args) => {
+      if (block === 'clip') { clipCommitStarted(); await clipGate; }
+      return originalDerived(...args);
     });
     const render = vi.spyOn(audio, 'render').mockImplementation(async (_renderProject, destination) => {
       await mkdir(dirname(destination), { recursive: true }); await writeFile(destination, wav);
@@ -252,6 +345,7 @@ describe('headless MCP media render-job cancellation', () => {
     const assetRace = await owner.callTool<{ jobId: string }>('media_manage', { action: 'consolidate', projectId: project.id, trackId: track.id, placeAtTick: 240 });
     await assetStarted;
     await owner.callTool('job_manage', { action: 'cancel', jobId: assetRace.jobId });
+    expect(projects.getJob(assetRace.jobId)).toMatchObject({ result: { renderSubject: { projectId: project.id, projectName: project.name, revision: 1, startTick: 0, trackIds: [track.id] } } });
     releaseAssetCommit();
     const assetCancelled = await waitForJob(assetRace.jobId, (job) => job.status === 'cancelled' && (job.result as { partial?: { project?: string } } | undefined)?.partial?.project === 'asset-committed');
     expect(assetCancelled).toMatchObject({
@@ -296,7 +390,7 @@ describe('headless MCP media render-job cancellation', () => {
     expect(help.guidance).toContain('queued audition/consolidation creates no job/render/cache/project transaction');
     expect(help.guidance).toContain('Running media-job cancellation is cooperative');
     const listed = await primary.rpc<{ tools: Array<{ name: string; description?: string }> }>('tools/list', {});
-    expect(listed.tools.find((tool) => tool.name === 'media_manage')?.description).toContain('audition/consolidation job creation shares it');
+    expect(listed.tools.find((tool) => tool.name === 'media_manage')?.description).toMatch(/audition\/consolidation job creation shares it/i);
 
     const project = projects.getActiveProject()!;
     const destinationTrack = Object.values(project.tracks).find((track) => track.kind !== 'master')!;

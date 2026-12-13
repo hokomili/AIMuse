@@ -1,10 +1,10 @@
-import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 import {
-  createId, createTrack, HUMAN_ACTOR, nowIso,
+  createId, createTrack, entityBase, HUMAN_ACTOR, nowIso,
   type Actor, type AsyncJob, type AuthorityPolicy, type ProjectTransaction,
 } from '@aimuse/core';
 import { AudioEngineController } from '../../src/main/audio-engine';
@@ -32,6 +32,7 @@ interface ToolCallResult {
 
 interface TestClient {
   callTool<T>(name: string, args: Record<string, unknown>): Promise<T>;
+  listTools(): Promise<Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }>>;
   close(): Promise<void>;
 }
 
@@ -119,6 +120,7 @@ describe('headless authenticated MCP export cancellation', () => {
     expect(sessionId).toBeTruthy();
     await request({ jsonrpc: '2.0', method: 'notifications/initialized' }, sessionId!);
     const client: TestClient = {
+      listTools: async () => { const response = await request({ jsonrpc: '2.0', id: ++requestId, method: 'tools/list', params: {} }, sessionId!); expect(response.message?.error).toBeUndefined(); return (response.message!.result as { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> }).tools; },
       callTool: async <T>(toolName: string, args: Record<string, unknown>): Promise<T> => {
         const response = await request({ jsonrpc: '2.0', id: ++requestId, method: 'tools/call', params: { name: toolName, arguments: args } }, sessionId!);
         expect(response.response.status).toBe(200);
@@ -144,6 +146,58 @@ describe('headless authenticated MCP export cancellation', () => {
     }
     throw new Error(`Timed out waiting for export job ${jobId}.`);
   }
+
+  // This helper follows the current trusted desktop IPC's service entry.
+  const cancelFromEditor = (jobId: string) => host.cancelJob(jobId);
+
+  // This helper follows the current trusted desktop Stop Agents entry.
+  const stopFromEditor = (projectId?: string) => host.stopAgents(projectId);
+
+  it('discovers and executes opt-in master WAV cues through the existing authenticated owner job', async () => {
+    const owner = await createClient('Master cue owner'); const foreign = await createClient('Master cue foreign');
+    await owner.callTool('session_manage', { action: 'join', name: 'Cue Owner' }); await foreign.callTool('session_manage', { action: 'join', name: 'Cue Foreign' });
+    const schema = (await owner.listTools()).find(tool => tool.name === 'export_manage')!.inputSchema; expect(schema.properties!.includeCues).toMatchObject({ type: 'boolean' });
+    const project = projects.getActiveProject()!; const marker = { ...entityBase('marker'), tick: 0, name: 'Start é', color: '#ff8800', kind: 'cue' as const };
+    const transaction: ProjectTransaction = { id: createId('tx'), clientOperationId: createId('cue-fixture'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Add cue fixture', createdAt: nowIso(), operations: [{ kind: 'marker.add', marker }], checkpointPolicy: 'none' };
+    expect(await projects.apply(transaction, HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const before = projects.getProject(project.id)!;
+    const bytes = encodeFloat32Wav([Float32Array.from({ length: 12000 }, (_, i) => 0.2 * Math.sin(i * 0.04)), Float32Array.from({ length: 12000 }, (_, i) => -0.1 * Math.sin(i * 0.04))], 48000);
+    const render = vi.spyOn(audio, 'render').mockImplementation(async (subject, destination, _start, _end, _tracks, options) => { expect(subject).toEqual(before); expect(options).toEqual({ skipMasterFader: true }); await writeFile(destination, bytes); return { destination, durationSamples: 12000, warnings: [] }; });
+    const destination = join(root, 'cue-master.wav'); const started = await owner.callTool<{ jobId: string }>('export_manage', { projectId: project.id, kind: 'master', destination, format: 'wav', startTick: 0, endTick: 480, includeCues: true });
+    const job = await waitForJob(started.jobId, job => ['completed', 'failed'].includes(job.status)); expect(job.status).toBe('completed');
+    const observed = await owner.callTool<{ result: { cueMetadata: { cuePoints: unknown[] } } }>('job_manage', { action: 'inspect', jobId: started.jobId }); expect(observed.result.cueMetadata.cuePoints).toEqual([{ cueId: 2, marker: before.markers[marker.id], frame: 0, label: 'Start é' }]);
+    await expect(foreign.callTool('job_manage', { action: 'inspect', jobId: started.jobId })).resolves.toEqual({ error: 'job_not_found' }); expect((await readFile(destination)).includes(Buffer.from('cue '))).toBe(true); expect(projects.getProject(project.id)).toEqual(before); expect(render).toHaveBeenCalledTimes(1); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it('Stop Agents cancels a waiting export before output and releases review capacity', async () => {
+    const owner = await createClient('Stopped waiting export owner'); const projectId = projects.getActiveProjectId()!; await owner.callTool('session_manage', { action: 'join', name: 'Stopped Waiting Export Owner', projectId });
+    const destination = join(tmpdir(), basename(root) + '-stop-waiting-export'); const queued = await owner.callTool<{ jobId: string }>('export_manage', { projectId, kind: 'midi', destination, overwrite: false }); await waitForJob(queued.jobId, job => job.status === 'waiting-for-user');
+    expect(stopFromEditor(projectId)).toBe(1); expect(projects.getJob(queued.jobId)).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { output: 'unchanged', project: 'unchanged' } } }); expect(projects.getJob(queued.jobId)).not.toHaveProperty('approval'); expect(projects.resolveJob(queued.jobId, 'allow-once')).toMatchObject({ status: 'cancelled' }); await expect(access(destination + '.mid')).rejects.toThrow();
+    const next = await owner.callTool<{ jobId: string }>('export_manage', { projectId, kind: 'midi', destination, overwrite: false }); await waitForJob(next.jobId, job => job.status === 'waiting-for-user'); cancelFromEditor(next.jobId); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it('Stop Agents reports running export uncertainty and retains late output without replay', async () => {
+    const owner = await createClient('Stopped running export owner'); const projectId = projects.getActiveProjectId()!; await owner.callTool('session_manage', { action: 'join', name: 'Stopped Running Export Owner', projectId }); const before = projects.getProject(projectId)!; const started = deferred(); const release = deferred();
+    const render = vi.spyOn(audio, 'render').mockImplementation(async (_project, destination) => { started.resolve(); await release.promise; await mkdir(dirname(destination), { recursive: true }); await writeFile(destination, wav); return { destination, durationSamples: 2_048, warnings: [] }; });
+    const destination = join(root, 'stop-running-export'); const queued = await owner.callTool<{ jobId: string }>('export_manage', { projectId, kind: 'master', destination, format: 'wav', overwrite: false }); await started.promise;
+    try { expect(stopFromEditor(projectId)).toBe(1); expect(projects.getJob(queued.jobId)).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { output: 'may-be-partial', project: 'unchanged' } } }); }
+    finally { release.resolve(); await waitForJob(queued.jobId, job => (job.result as { partial?: { output?: string } })?.partial?.output === 'retained'); }
+    const settled = projects.getJob(queued.jobId)!; expect(settled).toMatchObject({ status: 'cancelled', result: { destination: destination + '.wav', partial: { output: 'retained', project: 'unchanged' } } }); expect(stopFromEditor(projectId)).toBe(0); expect(projects.getJob(queued.jobId)).toEqual(settled); expect(projects.getProject(projectId)).toEqual(before); await expect(access(destination + '.wav')).resolves.toBeUndefined(); expect(render).toHaveBeenCalledTimes(1); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it('human Jobs Cancel reports waiting export output unchanged and clears approval without writes', async () => {
+    const owner = await createClient('Human waiting export owner'); await owner.callTool('session_manage', { action: 'join', name: 'Human Waiting Export Owner' }); const projectId = projects.getActiveProjectId()!;
+    const destination = join(tmpdir(), basename(root) + '-human-waiting-export'); const queued = await owner.callTool<{ jobId: string }>('export_manage', { projectId, kind: 'midi', destination, overwrite: false }); await waitForJob(queued.jobId, job => job.status === 'waiting-for-user');
+    const cancelled = cancelFromEditor(queued.jobId); expect(cancelled).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { output: 'unchanged', project: 'unchanged' } } }); expect(cancelled).not.toHaveProperty('approval'); expect(projects.resolveJob(queued.jobId, 'allow-once')).toMatchObject({ status: 'cancelled' }); await expect(access(destination + '.mid')).rejects.toThrow(); expect(audioStart).not.toHaveBeenCalled();
+  });
+
+  it('human Jobs Cancel immediately reports running export uncertainty and retains late output', async () => {
+    const owner = await createClient('Human running export owner'); await owner.callTool('session_manage', { action: 'join', name: 'Human Running Export Owner' }); const projectId = projects.getActiveProjectId()!; const before = projects.getProject(projectId)!; const started = deferred(); const release = deferred();
+    const render = vi.spyOn(audio, 'render').mockImplementation(async (_project, destination) => { started.resolve(); await release.promise; await mkdir(dirname(destination), { recursive: true }); await writeFile(destination, wav); return { destination, durationSamples: 2_048, warnings: [] }; });
+    const destination = join(root, 'human-running-export'); const queued = await owner.callTool<{ jobId: string }>('export_manage', { projectId, kind: 'master', destination, format: 'wav', overwrite: false }); await started.promise;
+    try { expect(cancelFromEditor(queued.jobId)).toMatchObject({ status: 'cancelled', cancellable: false, result: { partial: { output: 'may-be-partial', project: 'unchanged' } } }); }
+    finally { release.resolve(); await waitForJob(queued.jobId, job => (job.result as { partial?: { output?: string } })?.partial?.output === 'retained'); }
+    const settled = projects.getJob(queued.jobId)!; expect(settled).toMatchObject({ status: 'cancelled', result: { destination: destination + '.wav', partial: { output: 'retained', project: 'unchanged' } } }); expect(cancelFromEditor(queued.jobId)).toEqual(settled); expect(projects.getProject(projectId)).toEqual(before); await expect(access(destination + '.wav')).resolves.toBeUndefined(); expect(render).toHaveBeenCalledTimes(1); expect(audioStart).not.toHaveBeenCalled();
+  });
 
   it('keeps late master success or failure terminally cancelled and owner-private without cleaning retained output', async () => {
     const unauthorized = await fetch(url, {

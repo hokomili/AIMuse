@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HUMAN_ACTOR, createId, createTrack, entityBase, nowIso, validateProjectIntegrity, type Actor, type AsyncJob, type AudioClip, type Checkpoint, type GenerationProvenance, type MediaAsset, type ProjectOperation, type ProjectTransaction } from '@aimuse/core';
+import { HUMAN_ACTOR, createId, createTrack, entityBase, nowIso, validateProjectIntegrity, type Actor, type AsyncJob, type AudioClip, type Checkpoint, type GenerationProvenance, type MediaAsset, type MidiClip, type MidiNote, type ProjectOperation, type ProjectTransaction } from '@aimuse/core';
 import { AudioEngineController } from '../../src/main/audio-engine';
 import { RecoveryJournal } from '../../src/main/journal';
 import { readProjectFolder, saveProjectFolder } from '../../src/main/persistence';
@@ -309,6 +309,30 @@ describe('ProjectService collaboration invariants', () => {
     expect(result.checkpointId).toBeTruthy();
     const committed = projects.getActiveProject()!;
     expect(committed.checkpoints[result.checkpointId!]).toMatchObject({ automatic: true });
+  });
+
+  it('blocks agent note edits and transforms during a clip lock while allowing human and unrelated edits', async () => {
+    const project = projects.getActiveProject()!; const trackId = project.trackOrder[0];
+    const note: MidiNote = { ...entityBase('note'), startTick: 0, durationTicks: 480, pitch: 60, velocity: 0.8, releaseVelocity: 0.5, channel: 0, probability: 1 };
+    const clip: MidiClip = { ...entityBase('clip'), kind: 'midi', trackId, name: 'Protected notes', color: '#8b5cf6', startTick: 3840, durationTicks: 3840, muted: false, gainDb: 0, fadeIn: { durationTicks: 0, curve: 'linear' }, fadeOut: { durationTicks: 0, curve: 'linear' }, loopEnabled: false, notes: { [note.id]: note }, noteOrder: [note.id], controls: {}, controlOrder: [], pitchBends: {}, pitchBendOrder: [] };
+    const otherNote = { ...note, ...entityBase('note') };
+    const otherClip: MidiClip = { ...clip, ...entityBase('clip'), startTick: 7680, notes: { [otherNote.id]: otherNote }, noteOrder: [otherNote.id] };
+    expect(await projects.apply(transaction(HUMAN_ACTOR, [{ kind: 'clip.add', clip }, { kind: 'clip.add', clip: otherClip }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' });
+    const observed = () => projects.getActiveProject()!.clips[clip.id] as MidiClip;
+    const request = { projectId: project.id, entityIds: [clip.id], range: { trackId, startTick: clip.startTick, endTick: clip.startTick + clip.durationTicks } };
+    const lock = projects.acquireLock(request); expect(lock.acquired).toBe(true);
+    const update = (): ProjectOperation => ({ kind: 'midi.note.update', clipId: clip.id, noteId: note.id, changes: { pitch: 62 }, expectedRevision: observed().revision });
+    expect(await projects.apply(transaction(AGENT_A, [update()]), AGENT_A)).toMatchObject({ status: 'locked' });
+    expect(observed().notes[note.id].pitch).toBe(60);
+    expect(await projects.apply(transaction(HUMAN_ACTOR, [update()]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' });
+    expect(observed().notes[note.id].pitch).toBe(62); expect(projects.holdLock(lock.lockId!).held).toBe(true);
+    expect(await projects.apply(transaction(AGENT_A, [{ kind: 'midi.semantic', clipId: clip.id, action: 'transpose', semitones: 3, expectedRevision: observed().revision }]), AGENT_A)).toMatchObject({ status: 'locked' });
+    expect(observed().notes[note.id].pitch).toBe(62);
+    expect(await projects.apply(transaction(AGENT_A, [{ kind: 'midi.note.update', clipId: otherClip.id, noteId: otherNote.id, changes: { pitch: 65 }, expectedRevision: projects.getActiveProject()!.clips[otherClip.id].revision }]), AGENT_A)).toMatchObject({ status: 'committed' });
+    expect(projects.acquireLock(request).acquired).toBe(false);
+    projects.releaseLock(lock.lockId!);
+    expect(await projects.apply(transaction(AGENT_A, [{ kind: 'midi.semantic', clipId: clip.id, action: 'transpose', semitones: 3, expectedRevision: observed().revision }]), AGENT_A)).toMatchObject({ status: 'committed' });
+    expect(observed().notes[note.id].pitch).toBe(65); expect(projects.snapshot().locks).toEqual([]);
   });
 
   it('scopes identical timeline ranges per project and clears closed-project lock timers', async () => {

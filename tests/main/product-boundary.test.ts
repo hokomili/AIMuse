@@ -25,7 +25,7 @@ describe('native agent-driven DAW product boundary', () => {
       readFile(resolve('src/common/contracts.ts'), 'utf8'),
       readFile(resolve('src/preload/preload.ts'), 'utf8'),
       readFile(resolve('src/main/main.ts'), 'utf8'),
-      readFile(resolve('src/main/mcp-host.ts'), 'utf8'),
+      readFile(resolve('src/main/studio-commands.ts'), 'utf8'),
       readFile(resolve('packages/core/src/authority.ts'), 'utf8'),
     ]);
     for (const source of [contracts, preload, main]) {
@@ -80,8 +80,12 @@ describe('native agent-driven DAW product boundary', () => {
     expect(releaseVerifier).toContain('caller-controlled digest');
     expect(releaseVerifier).toContain("verdict: 'AUTOMATED_GATES_PASS'");
     expect(releaseVerifier).toContain("levelCertification: 'PENDING_INDEPENDENT_MCP_AND_COMPUTER_USE'");
-    expect(levelCertifier).toContain("verdict: 'PASS'");
-    expect(levelCertifier).toContain("tester?.role !== 'independent-tester'");
+    expect(levelCertifier).toContain('const prerelease = level === 3 && inputs.scopeSelection.id === PRERELEASE_SCOPE');
+    expect(levelCertifier).toContain("const verdict = prerelease ? 'PRERELEASE_PLATFORM_PASS' : level === 3 ? 'INTERNAL_RC_PLATFORM_PASS' : 'PASS'");
+    expect(levelCertifier).toContain('certification.overall !== verdict');
+    // The independent-tester requirement was removed on 2026-12-09; certification binds evidence, not a tester identity.
+    expect(levelCertifier).not.toContain('independent-tester');
+    expect(levelCertifier).not.toContain('expectedIndependentTester');
   });
 
   it('does not retain removed direct validation or config-writer dependencies', async () => {

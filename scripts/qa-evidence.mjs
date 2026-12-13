@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 
 const REDACTED_CONNECTION_FIELDS = new Set([
@@ -57,6 +57,10 @@ export function validateRedactedConnection(value, manifestValue) {
   return connection;
 }
 
+// Keep local writers to a single destination in call order. The staged
+// replacement remains atomic for readers and writers in other processes.
+const destinationTails = new Map();
+
 export async function atomicWriteJsonEvidence(path, value, options = {}) {
   const { beforeRename, faultAt, validate } = options;
   if (faultAt !== undefined && !FAULT_STAGES.has(faultAt)) throw new Error(`Unknown atomic evidence fault stage: ${faultAt}.`);
@@ -64,6 +68,21 @@ export async function atomicWriteJsonEvidence(path, value, options = {}) {
   if (validate !== undefined && typeof validate !== 'function') throw new Error('validate must be a function.');
 
   const text = `${JSON.stringify(value, null, 2)}\n`;
+  const destination = resolve(path);
+  const key = process.platform === 'win32' ? destination.toUpperCase() : destination;
+  const previous = destinationTails.get(key);
+  const turn = Promise.withResolvers();
+  destinationTails.set(key, turn.promise);
+  try {
+    await previous;
+    return await stageJson(destination, text, { beforeRename, faultAt, validate });
+  } finally {
+    if (destinationTails.get(key) === turn.promise) destinationTails.delete(key);
+    turn.resolve();
+  }
+}
+
+async function stageJson(path, text, { beforeRename, faultAt, validate }) {
   const bytes = Buffer.from(text, 'utf8');
   const temporaryPath = `${path}.${process.pid}.${Date.now()}.${randomBytes(8).toString('hex')}.tmp`;
   await mkdir(dirname(path), { recursive: true });

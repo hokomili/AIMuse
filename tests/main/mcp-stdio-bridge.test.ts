@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildAgentClientSetup } from '../../src/common/agent-clients';
 import { EngineRuntime } from '../../src/main/engine-runtime';
 import { buildMcpBridgeLaunch } from '../../src/main/mcp-bridge-entry';
-import { mcpRuntimeStateLocation, publishMcpRuntimeState, readMcpRuntimeState, type McpRuntimeState } from '../../src/main/mcp-runtime-state';
+import { mcpRuntimeStateLocation, prepareMcpRuntimeStateRoot, publishMcpRuntimeState, readPreparedMcpRuntimeState, type McpRuntimeState } from '../../src/main/mcp-runtime-state';
 import { McpStdioBridge } from '../../src/main/mcp-stdio-bridge';
 import { profileIdForPath } from '../../src/main/profile-identity';
 
@@ -214,12 +214,15 @@ describe('stable AIMuse stdio bridge lifecycle', () => {
 
     const firstAuthority = firstRuntime.mcp.connection();
     expect(firstAuthority.url).toBeTruthy();
-    const firstState = await readMcpRuntimeState(root, profileId);
+    // Pin the same directory across both observations. Re-preparing it would
+    // rewrite ACLs on Windows and could hide replacement by the competing owner.
+    const observedRoot = await prepareMcpRuntimeStateRoot(root);
+    const firstState = await readPreparedMcpRuntimeState(observedRoot, profileId);
     expect(firstState).toMatchObject({ pid: process.pid, instanceId: firstAuthority.instanceId, url: firstAuthority.url, token: firstAuthority.token });
     competingRuntime = new EngineRuntime({ userDataPath: root, profileId, appVersion: 'test', mode: 'headless' });
     await competingRuntime.start();
     expect(competingRuntime.projects.getMcpInfo()).toMatchObject({ running: false, message: expect.stringMatching(/another live AIMuse engine/iu) });
-    expect(await readMcpRuntimeState(root, profileId)).toEqual(firstState);
+    expect(await readPreparedMcpRuntimeState(observedRoot, profileId)).toEqual(firstState);
     await competingRuntime.stop();
     competingRuntime = undefined;
     const staleSessionId = await directInitialize(firstAuthority.url!, firstAuthority.token);

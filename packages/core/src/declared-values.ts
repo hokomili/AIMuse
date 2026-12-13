@@ -35,7 +35,7 @@ export function declaredActorError(actor: Actor | null | undefined, label: strin
 
 export function declaredProjectRootError(project: AIMuseProject | null | undefined): string | undefined {
   if (!project || typeof project !== 'object' || !isDeclaredId(project.id)) return 'Project has an invalid ID.';
-  if (!Number.isInteger(project.revision) || project.revision < 0) return `Project ${project.id} has an invalid revision.`;
+  if (!Number.isSafeInteger(project.revision) || project.revision < 0) return `Project ${project.id} has an invalid revision.`;
   if (!isDeclaredIsoTimestamp(project.createdAt)) return `Project ${project.id} has an invalid creation timestamp.`;
   if (!isDeclaredIsoTimestamp(project.updatedAt)) return `Project ${project.id} has an invalid update timestamp.`;
   const actorError = declaredActorError(project.createdBy, 'Project creator');
@@ -47,7 +47,7 @@ export function declaredProjectRootError(project: AIMuseProject | null | undefin
 
 export function declaredEntityBaseError(entity: EntityBase | null | undefined, label: string): string | undefined {
   if (!entity || typeof entity !== 'object' || !isDeclaredId(entity.id)) return `${label} has an invalid entity ID.`;
-  if (!Number.isInteger(entity.revision) || entity.revision < 0) return `${label} ${entity.id} has an invalid entity revision.`;
+  if (!Number.isSafeInteger(entity.revision) || entity.revision < 0) return `${label} ${entity.id} has an invalid entity revision.`;
   if (!isDeclaredIsoTimestamp(entity.createdAt)) return `${label} ${entity.id} has an invalid creation timestamp.`;
   if (!isDeclaredIsoTimestamp(entity.updatedAt)) return `${label} ${entity.id} has an invalid update timestamp.`;
   if (!isDeclaredId(entity.createdBy)) return `${label} ${entity.id} has an invalid creator ID.`;

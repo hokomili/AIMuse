@@ -37,11 +37,18 @@ function weighting(sampleRate: number): [Biquad, Biquad] {
   return [shelf, highpass];
 }
 
+/** Existing measurement format bounds, usable on a verified header before PCM allocation. */
+export function assertLoudnessSourceFormat({ channels, frames, sampleRate }: Pick<DecodedWav, 'channels' | 'frames' | 'sampleRate'>): void {
+  if (![1, 2].includes(channels)) throw new Error('Loudness measurement supports mono/stereo WAV only; multichannel audio requires an explicit channel layout.');
+  if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 384000 || !Number.isInteger(frames) || frames < 0) throw new Error('Invalid PCM dimensions for loudness measurement.');
+}
+
 /** Independent channel filtering/power, 400 ms blocks, 75% overlap, -70/-10 LU gates. */
 export function measureLoudness(decoded: DecodedWav): LoudnessMeasurement {
   const { channels, frames, sampleRate, data } = decoded;
   if (![1, 2].includes(channels) || data.length !== channels) throw new Error('Loudness measurement supports mono/stereo WAV only; multichannel audio requires an explicit channel layout.');
-  if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 384000 || !Number.isInteger(frames) || frames < 0 || data.some(channel => channel.length !== frames)) throw new Error('Invalid PCM dimensions for loudness measurement.');
+  assertLoudnessSourceFormat(decoded);
+  if (data.some(channel => channel.length !== frames)) throw new Error('Invalid PCM dimensions for loudness measurement.');
   const blockFrames = Math.round(sampleRate * 0.4);
   const hopFrames = Math.round(sampleRate * 0.1);
   const states = data.map(() => weighting(sampleRate));

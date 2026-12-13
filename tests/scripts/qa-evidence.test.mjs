@@ -90,7 +90,7 @@ describe('atomic QA coordination evidence', () => {
     ]);
 
     const finalValue = JSON.parse(await readFile(target, 'utf8'));
-    expect([first, second]).toContainEqual(finalValue);
+    expect(finalValue).toEqual(second);
     expect(await temporaryFiles(root)).toEqual([]);
   });
 
@@ -161,7 +161,7 @@ describe('atomic QA coordination evidence', () => {
         const status = JSON.parse(result.stdout);
         expect(status.processInspection).toBe('performed');
         expect(status.processAlive).toBe(false);
-        expect(status.health).toEqual({ skipped: 'process not alive' });
+        expect(status.health).toEqual({ skipped: 'process absent' });
       } else {
         expect(result.stderr).toContain(`QA PID ${manifest.pid} is not alive`);
       }

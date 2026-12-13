@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest';
+import { HUMAN_ACTOR, applyHistoryPatches, applyProjectTransaction, createProject, createTrack, validateProjectIntegrity, validateTransaction } from '@aimuse/core';
+import { transaction } from '../../src/renderer/editor-helpers';
+import { captureTrackMove, trackDropPlan, trackMoveStillCurrent } from '../../src/renderer/track-move-gesture';
+
+function fixture() {
+  const project = createProject('song'); const folder = createTrack('folder', 'Band', '#abc'); const nested = createTrack('folder', 'Subgroup', '#abc'); const a = createTrack('audio', 'A', '#abc'); const b = createTrack('aux', 'B', '#abc'); const empty = createTrack('folder', 'Empty', '#abc');
+  project.tracks[folder.id] = folder; project.tracks[nested.id] = nested; project.tracks[a.id] = a; project.tracks[b.id] = b; project.tracks[empty.id] = empty; project.trackOrder.push(folder.id, empty.id); folder.childTrackIds = [nested.id, b.id]; nested.parentId = b.parentId = folder.id; nested.childTrackIds = [a.id]; a.parentId = nested.id; folder.collapsed = true; validateProjectIntegrity(project); return { project, folder, nested, a, b, empty };
+}
+describe('captured single-track hierarchy moves', () => {
+  it('captures independent arrays without changing canonical data', () => {
+    const { project, a } = fixture(); const before = structuredClone(project); const subject = captureTrackMove(project, a.id)!;
+    expect(subject.source).toMatchObject({ id: a.id, revision: 0, name: 'A', parentId: a.parentId }); expect(trackMoveStillCurrent(project, subject)).toBe(true); subject.rootOrder.reverse(); subject.tracks[a.parentId!].childTrackIds.length = 0; expect(project).toEqual(before); expect(captureTrackMove(project, 'missing')).toBeUndefined();
+  });
+  it('measures forward and backward root insertions after source removal with reversible attributed history', () => {
+    const { project, folder } = fixture(); const source = project.tracks[project.trackOrder[0]]; const subject = captureTrackMove(project, source.id)!; const plan = trackDropPlan(subject, folder.id, 'after')!; const before = structuredClone(project);
+    expect(plan.operation).toEqual({ kind: 'track.move', trackId: source.id, index: 2, expectedRevision: 0, expectedDestinationOrder: project.trackOrder }); const edit = validateTransaction(transaction(project, 'Pointer move', [plan.operation])); const result = applyProjectTransaction(project, edit); expect(result.project.trackOrder).toEqual([project.trackOrder[1], folder.id, source.id, project.trackOrder[3]]); expect(result.project.tracks[source.id].updatedBy).toBe(HUMAN_ACTOR.id); expect(project).toEqual(before);
+    const undo = applyHistoryPatches(result.project, result.inversePatches, HUMAN_ACTOR, 'Undo', 'undo', result.patches); expect(undo.trackOrder).toEqual(before.trackOrder); validateProjectIntegrity(undo); const retry = trackDropPlan(captureTrackMove(result.project, source.id)!, result.project.trackOrder[0], 'before')!; expect(retry.operation.index).toBe(0);
+  });
+  it('appends into an empty folder and moves a nested child to the root without changing other metadata or routing', () => {
+    const { project, a, empty, folder, nested } = fixture(); const plan = trackDropPlan(captureTrackMove(project, a.id)!, empty.id, 'inside')!; expect(plan.operation).toMatchObject({ parentId: empty.id, index: 0, expectedDestinationOrder: [] }); const result = applyProjectTransaction(project, transaction(project, 'Into empty', [plan.operation])).project; expect(result.tracks[empty.id].childTrackIds).toEqual([a.id]); expect(result.tracks[nested.id].childTrackIds).toEqual([]); expect(result.tracks[a.id]).toMatchObject({ routing: a.routing, clipIds: a.clipIds, deviceIds: a.deviceIds, parentId: empty.id, revision: 1 });
+    const root = trackDropPlan(captureTrackMove(result, a.id)!, folder.id, 'before')!; expect(root.operation).toMatchObject({ index: 2, expectedDestinationOrder: project.trackOrder, expectedRevision: 1 }); const moved = applyProjectTransaction(result, transaction(result, 'To root', [root.operation])).project; expect(moved.trackOrder).toEqual([...project.trackOrder.slice(0, 2), a.id, ...project.trackOrder.slice(2)]); validateProjectIntegrity(moved);
+  });
+  it('moves an entire folder while preserving descendant order, parents, content and collapsed state', () => {
+    const { project, folder, nested, a, b } = fixture(); const plan = trackDropPlan(captureTrackMove(project, folder.id)!, project.trackOrder[0], 'before')!; const result = applyProjectTransaction(project, transaction(project, 'Folder order', [plan.operation])).project;
+    expect(result.trackOrder[0]).toBe(folder.id); expect(result.tracks[folder.id].childTrackIds).toEqual(folder.childTrackIds); expect(result.tracks[folder.id].collapsed).toBe(true); for (const track of [nested, a, b]) expect(result.tracks[track.id]).toEqual(project.tracks[track.id]); validateProjectIntegrity(result);
+  });
+  it('recognizes adjacent no-ops and unavailable targets before creating an edit', () => {
+    const { project, b, nested } = fixture(); const subject = captureTrackMove(project, b.id)!; expect(trackDropPlan(subject, b.id, 'before')).toBeUndefined(); expect(trackDropPlan(subject, nested.id, 'after')).toBeUndefined(); expect(trackDropPlan(subject, 'missing', 'inside')).toBeUndefined(); expect(trackDropPlan(subject, b.id, 'inside')).toBeUndefined();
+  });
+  it('retains Master at root and rejects self/descendant cycles while allowing root Master order', () => {
+    const { project, folder, nested, a } = fixture(); const master = project.tracks[project.trackOrder[1]]; const subject = captureTrackMove(project, master.id)!; expect(trackDropPlan(subject, folder.id, 'inside')).toBeUndefined(); expect(trackDropPlan(subject, a.id, 'before')).toBeUndefined(); expect(trackDropPlan(subject, folder.id, 'after')).toBeDefined(); const group = captureTrackMove(project, folder.id)!; expect(trackDropPlan(group, nested.id, 'inside')).toBeUndefined(); expect(trackDropPlan(group, a.id, 'after')).toBeUndefined(); expect(trackDropPlan(group, folder.id, 'inside')).toBeUndefined();
+  });
+  it.each(['source revision', 'project', 'root order', 'membership', 'parent', 'collapse', 'kind', 'children'] as const)('retires a changed %s without repairing input', change => {
+    const { project, folder, a, b } = fixture(); const subject = captureTrackMove(project, a.id)!; const altered = structuredClone(project); if (change === 'source revision') altered.tracks[a.id].revision++; if (change === 'project') altered.id = 'different'; if (change === 'root order') altered.trackOrder.reverse(); if (change === 'membership') delete altered.tracks[b.id]; if (change === 'parent') altered.tracks[b.id].parentId = undefined; if (change === 'collapse') altered.tracks[folder.id].collapsed = false; if (change === 'kind') altered.tracks[b.id].kind = 'audio'; if (change === 'children') altered.tracks[folder.id].childTrackIds.reverse(); const before = structuredClone(altered); expect(trackMoveStillCurrent(altered, subject)).toBe(false); expect(altered).toEqual(before);
+  });
+  it('allows unrelated track metadata and project revision changes while retaining captured source and destination guards', () => {
+    const { project, a, b } = fixture(); const subject = captureTrackMove(project, a.id)!; const changed = applyProjectTransaction(project, transaction(project, 'Independent metadata', [{ kind: 'track.update', trackId: b.id, changes: { name: 'Other name', gainDb: -6 }, expectedRevision: 0 }])).project; expect(trackMoveStillCurrent(changed, subject)).toBe(true); const plan = trackDropPlan(subject, b.id, 'before')!; expect(plan.operation.expectedRevision).toBe(0); expect(plan.operation.expectedDestinationOrder).toEqual(project.tracks[b.parentId!].childTrackIds);
+  });
+  it('still rejects a queued stale destination atomically and accepts only a newly captured retry', () => {
+    const { project, folder, empty } = fixture(); const source = project.tracks[project.trackOrder[0]]; const plan = trackDropPlan(captureTrackMove(project, source.id)!, empty.id, 'after')!; const changed = applyProjectTransaction(project, transaction(project, 'Peer order', [{ kind: 'track.move', trackId: folder.id, index: 0, expectedRevision: 0 }])).project; expect(changed.tracks[source.id].revision).toBe(0); const before = structuredClone(changed);
+    expect(() => applyProjectTransaction(changed, transaction(changed, 'Stale queued move', [{ kind: 'project.rename', name: 'Rollback' }, plan.operation]))).toThrow(/destination order/); expect(changed).toEqual(before); const fresh = trackDropPlan(captureTrackMove(changed, source.id)!, empty.id, 'after')!; const result = applyProjectTransaction(changed, transaction(changed, 'Explicit fresh retry', [fresh.operation])).project; expect(result.trackOrder.at(-1)).toBe(source.id); validateProjectIntegrity(result);
+  });
+});

@@ -135,10 +135,14 @@ export function resolveRendererOutputSelection({
 } = {}) {
   const workspaceRoot = assertCanonicalPath(resolve(workspace), 'AIMuse workspace', platform);
   const formalRunValue = environment[FORMAL_RUN_ROOT_ENV];
-  if (formalRunValue === undefined) return {
-    outputDir: assertCanonicalPath(join(workspaceRoot, 'test-results', 'renderer-headless'), 'Renderer Playwright output directory', platform),
-    formalRunRoot: undefined,
-  };
+  if (formalRunValue === undefined) {
+    const configured = environment[RENDERER_OUTPUT_ENV];
+    const results = join(workspaceRoot, 'test-results');
+    const outputDir = assertCanonicalPath(configured === undefined ? join(results, 'renderer-headless') : absoluteEnvironmentPath(configured, RENDERER_OUTPUT_ENV), 'Renderer Playwright output directory', platform);
+    if (!strictDescendant(results, outputDir, platform)) throw new Error(`Maintainer renderer output must be a strict descendant of ${results}.`);
+    if (packagedE2ePathsOverlap(outputDir, join(results, 'luna-high'), platform)) throw new Error('Maintainer renderer output must not overlap preserved formal runs.');
+    return { outputDir, formalRunRoot: undefined };
+  }
   const formalRunRoot = assertCanonicalPath(absoluteEnvironmentPath(formalRunValue, FORMAL_RUN_ROOT_ENV), 'Formal run root', platform);
   const configured = environment[RENDERER_OUTPUT_ENV];
   const outputDir = assertCanonicalPath(

@@ -3,9 +3,10 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Midi } from '@tonejs/midi';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 import {
-  type Actor, type AsyncJob, type AuthorityPolicy, type ProjectTransaction,
+  createId, createTrack, HUMAN_ACTOR, nowIso, type Actor, type AsyncJob, type AuthorityPolicy, type ProjectTransaction,
 } from '@aimuse/core';
 import { AudioEngineController } from '../../src/main/audio-engine';
 import { AuthorityManager } from '../../src/main/authority-manager';
@@ -16,6 +17,7 @@ import { MediaManager } from '../../src/main/media-manager';
 import { PluginManager } from '../../src/main/plugin-manager';
 import { ProjectService } from '../../src/main/project-service';
 import { TransactionTraceStore } from '../../src/main/trace-store';
+import { encodeFloat32Wav } from '../../src/main/wav';
 
 interface RpcResultMessage {
   jsonrpc: '2.0';
@@ -127,11 +129,13 @@ describe('headless authenticated approved media-import terminality', () => {
   }
 
   async function source(name: string, value = name): Promise<string> {
-    const path = join(root, name); await writeFile(path, Buffer.from(`RIFF-${value}`)); return path;
+    const path = join(root, name); await writeFile(path, sourceBytes(value)); return path;
   }
 
+  function sourceBytes(value: string): Buffer { return encodeFloat32Wav([Float32Array.from(Buffer.from(value), byte => (byte - 128) / 128)], 48000); }
+
   function managedPath(value: string): string {
-    return join(root, 'managed', 'media', createHash('sha256').update(Buffer.from(`RIFF-${value}`)).digest('hex'));
+    return join(root, 'managed', 'media', createHash('sha256').update(sourceBytes(value)).digest('hex'));
   }
 
   async function installReadAuthority(): Promise<void> {
@@ -142,6 +146,15 @@ describe('headless authenticated approved media-import terminality', () => {
     };
     await expect(authority.install(policy)).resolves.toEqual({ installed: true });
   }
+
+  it('registers authorized MIDI against the current queued hierarchy with authenticated attribution', async () => {
+    await installReadAuthority(); const owner = await createClient('Current MIDI import owner'); const joined = await owner.callTool<{ actor: Actor }>('session_manage', { action: 'join', name: 'Current MIDI Import Owner' }); const project = projects.getActiveProject()!; const master = Object.values(project.tracks).find(track => track.kind === 'master')!; const tail = createTrack('aux', 'Peer tail', '#8b5cf6'); const midi = new Midi(); const track = midi.addTrack(); track.name = 'Authenticated imported track'; track.addNote({ midi: 60, ticks: 480, durationTicks: 240 }); const path = join(root, 'current.mid'); await writeFile(path, midi.toArray());
+    const gate = deferred(); const entered = deferred(); const prepare = audio.prepareProject.bind(audio); vi.spyOn(audio, 'prepareProject').mockImplementationOnce(async value => { entered.resolve(); await gate.promise; return prepare(value); }); const peer = projects.apply({ id: createId('tx'), clientOperationId: createId('op'), projectId: project.id, actor: HUMAN_ACTOR, label: 'Concurrent MIDI import fixture', createdAt: nowIso(), checkpointPolicy: 'none', operations: [{ kind: 'track.move', trackId: master.id, index: 0, expectedRevision: master.revision }, { kind: 'track.add', track: tail }, { kind: 'track.update', trackId: project.trackOrder[0], changes: { pan: 0.5 }, expectedRevision: project.tracks[project.trackOrder[0]].revision }] }, HUMAN_ACTOR); await entered.promise;
+    const queued = deferred(); const derive = projects.applyDerived.bind(projects); vi.spyOn(projects, 'applyDerived').mockImplementationOnce((...args) => { const result = derive(...args); queued.resolve(); return result; }); const request = owner.callTool<{ imported: Array<{ asset: { id: string; createdBy: string } }>; warnings: string[] }>('media_manage', { action: 'import', projectId: project.id, paths: [path] });
+    try {
+      await queued.promise; gate.resolve(); expect(await peer).toMatchObject({ status: 'committed' }); const afterPeer = projects.getProject(project.id)!; const result = await request; expect(result.warnings).toEqual([]); expect(result.imported).toHaveLength(1); const current = projects.getProject(project.id)!; const imported = Object.values(current.tracks).find(track => track.name === 'Authenticated imported track')!; const clip = current.clips[imported.clipIds[0]]; if (clip.kind !== 'midi') throw new Error('MIDI fixture expected'); expect(current.trackOrder).toEqual([imported.id, ...afterPeer.trackOrder]); expect(imported.routing.outputTrackId).toBe(master.id); expect(clip.notes[clip.noteOrder[0]]).toMatchObject({ startTick: 960, durationTicks: 480, createdBy: joined.actor.id }); expect([result.imported[0].asset, imported, current.devices[imported.deviceIds[0]], clip].every(entity => entity.createdBy === joined.actor.id)).toBe(true); expect(current.settings).toEqual(afterPeer.settings); expect(current.revision).toBe(afterPeer.revision + 1); expect(projects.listJobs()).toHaveLength(0); expect(audioStart).not.toHaveBeenCalled();
+    } finally { gate.resolve(); await Promise.allSettled([peer, request]); }
+  });
 
   it('cancels while waiting before file effects, preserves privacy and gate reuse, and leaves direct authorized import synchronous', async () => {
     const unauthorized = await fetch(url, {
@@ -218,7 +231,7 @@ describe('headless authenticated approved media-import terminality', () => {
     const imported = (retained.result as { output: { imported: Array<{ asset: { id: string } }> } }).output.imported[0].asset; const after = projects.getProject(project.id)!;
     expect(after).toMatchObject({ revision: before.revision + 1 }); expect(after.assets[imported.id]).toMatchObject({ createdBy: joined.actor.id, updatedBy: joined.actor.id, externalPath: managedPath('late-copy.wav') });
     expect(after.activity.at(-1)).toMatchObject({ actor: { id: joined.actor.id, kind: 'agent' }, label: 'Import late-copy.wav', status: 'committed' });
-    expect(projects.getAssetSource(project.id, imported.id)).toBe(managedPath('late-copy.wav')); expect(await readFile(managedPath('late-copy.wav'), 'utf8')).toBe('RIFF-late-copy.wav');
+    expect(projects.getAssetSource(project.id, imported.id)).toBe(managedPath('late-copy.wav')); expect((await readFile(managedPath('late-copy.wav'))).equals(sourceBytes('late-copy.wav'))).toBe(true);
     await expect(owner.callTool('job_manage', { action: 'inspect', jobId: queued.jobId })).resolves.toMatchObject({ status: 'cancelled', next: { tool: 'project_observe', guidance: expect.stringMatching(/not rolled back or cleaned up.*did not retry/) } });
     expect(upsert.mock.calls.map(([job]) => job).filter((job) => job.id === queued.jobId).map((job) => job.status)).not.toContain('completed');
     expect(upsert.mock.calls.map(([job]) => job).filter((job) => job.id === queued.jobId).map((job) => job.status)).not.toContain('failed');
@@ -249,7 +262,7 @@ describe('headless authenticated approved media-import terminality', () => {
           continuation: 'fulfilled', requestedFiles: 4,
           files: [
             { index: 0, outcome: 'imported', sourceRead: 'completed', cache: 'retained', projectTransaction: 'committed', assetSource: 'registered' },
-            { index: 1, outcome: 'warning', sourceRead: 'completed', cache: 'may-be-partial', projectTransaction: 'unchanged', assetSource: 'unchanged', warning: 'copy-warning.wav: Injected cache-copy failure' },
+            { index: 1, outcome: 'warning', sourceRead: 'completed', cache: 'unchanged', projectTransaction: 'unchanged', assetSource: 'unchanged', warning: 'copy-warning.wav: Injected cache-copy failure' },
             { index: 2, outcome: 'warning', sourceRead: 'completed', cache: 'retained', projectTransaction: 'unchanged', assetSource: 'unchanged', warning: 'transaction-conflict.wav: Injected import transaction conflict' },
             { index: 3, outcome: 'imported', sourceRead: 'completed', cache: 'retained', projectTransaction: 'committed', assetSource: 'registered' },
           ],
@@ -260,7 +273,7 @@ describe('headless authenticated approved media-import terminality', () => {
     expect(Object.values(after.assets).filter((asset) => asset.source === 'import').map((asset) => asset.name).sort()).toEqual(['first-success.wav', 'later-success.wav']);
     expect(after.activity.filter((entry) => entry.label.startsWith('Import ')).map((entry) => entry.label)).toEqual(['Import first-success.wav', 'Import later-success.wav']);
     for (const asset of Object.values(after.assets).filter((candidate) => candidate.source === 'import')) { expect(asset.createdBy).toBe(joined.actor.id); expect(projects.getAssetSource(project.id, asset.id)).toBe(asset.externalPath); }
-    expect(await readFile(managedPath('copy-warning.wav'), 'utf8')).toBe('injected-partial-cache'); expect(await readFile(managedPath('transaction-conflict.wav'), 'utf8')).toBe('RIFF-transaction-conflict.wav'); expect(applySpy).toHaveBeenCalledTimes(3); expect(audioStart).not.toHaveBeenCalled();
+    await expect(readFile(managedPath('copy-warning.wav'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' }); expect((await readFile(managedPath('transaction-conflict.wav'))).equals(sourceBytes('transaction-conflict.wav'))).toBe(true); expect(applySpy).toHaveBeenCalledTimes(3); expect(audioStart).not.toHaveBeenCalled();
   });
 
   it('retains an earlier commit and conservative current-file effects when a cancelled transaction returns engine-error late', async () => {
@@ -303,7 +316,7 @@ describe('headless authenticated approved media-import terminality', () => {
       },
     });
     const after = projects.getProject(project.id)!; expect(after.revision).toBe(before.revision + 1); expect(Object.values(after.assets).filter((asset) => asset.source === 'import').map((asset) => asset.name)).toEqual(['committed-before-failure.wav']);
-    expect(await readFile(managedPath('transaction-failure.wav'), 'utf8')).toBe('RIFF-transaction-failure.wav'); expect(applySpy).toHaveBeenCalledTimes(2);
+    expect((await readFile(managedPath('transaction-failure.wav'))).equals(sourceBytes('transaction-failure.wav'))).toBe(true); expect(applySpy).toHaveBeenCalledTimes(2);
     expect(upsert.mock.calls.map(([job]) => job).filter((job) => job.id === queued.jobId).map((job) => job.status)).not.toContain('completed');
     expect(upsert.mock.calls.map(([job]) => job).filter((job) => job.id === queued.jobId).map((job) => job.status)).not.toContain('failed');
     expect(audioStart).not.toHaveBeenCalled();

@@ -64,9 +64,11 @@ describe('QA-10 private-root Node-API provider boundary', () => {
       run_root: 'E:\\AIMuse\\test-results\\qa10-provider',
       node_api_root: 'C:\\headers',
     });
-    expect(assertDirectChild('E:\\AIMuse\\test-results\\qa10-provider', 'Run root')).toBe('E:\\AIMuse\\test-results\\qa10-provider');
-    expect(() => assertDirectChild('E:\\AIMuse\\test-results', 'Run root')).toThrow('exact direct child');
-    expect(() => assertDirectChild('E:\\AIMuse\\test-results\\nested\\qa10-provider', 'Run root')).toThrow('exact direct child');
+    const evidence = resolve('test-results');
+    const run = join(evidence, 'qa10-provider');
+    expect(assertDirectChild(run, 'Run root')).toBe(run);
+    expect(() => assertDirectChild(evidence, 'Run root')).toThrow('exact direct child');
+    expect(() => assertDirectChild(join(evidence, 'nested', 'qa10-provider'), 'Run root')).toThrow('exact direct child');
   });
 
   it('binds provider verification to the explicit run root regardless of ambient CWD', async () => {

@@ -7,6 +7,7 @@ import {
   entityBase,
   nowIso,
   validateProjectIntegrity,
+  validateTransaction,
   type Actor,
   type MidiClip,
   type MidiControlEvent,
@@ -77,6 +78,48 @@ function populatedProject() {
 }
 
 describe('MIDI note, control and pitch-bend integrity', () => {
+  it.each(['control', 'bend'] as const)('guards stale %s add/update/delete and preserves canonical undo/redo', kind => {
+    const { project, midi, midiControl, pitchBend } = populatedProject();
+    const eventId = kind === 'control' ? midiControl.id : pitchBend.id;
+    const revision = project.clips[midi.id].revision;
+    const update = (expectedRevision: number, value: number): ProjectOperation => ({ kind: kind === 'control' ? 'midi.control.update' : 'midi.pitch-bend.update', clipId: midi.id, eventId, changes: { value }, expectedRevision });
+    const concurrent = applyProjectTransaction(project, transaction(project.id, [update(revision, 0.25)], AGENT), { authenticatedActor: AGENT }).project;
+    const original = structuredClone(concurrent);
+    const stale: ProjectOperation[] = [update(revision, 0.5), { kind: kind === 'control' ? 'midi.control.delete' : 'midi.pitch-bend.delete', clipId: midi.id, eventId, expectedRevision: revision }, kind === 'control'
+      ? { kind: 'midi.control.add', clipId: midi.id, event: control(480), expectedRevision: revision }
+      : { kind: 'midi.pitch-bend.add', clipId: midi.id, event: bend(480), expectedRevision: revision }];
+    for (const operation of stale) { expect(() => applyProjectTransaction(concurrent, validateTransaction(transaction(project.id, [operation], REVIEWER)), { authenticatedActor: REVIEWER })).toThrow(); expect(concurrent).toEqual(original); }
+    const edited = applyProjectTransaction(concurrent, validateTransaction(transaction(project.id, [update(concurrent.clips[midi.id].revision, 0.5)], REVIEWER)), { authenticatedActor: REVIEWER });
+    const event = (state: typeof project) => { const clip = state.clips[midi.id] as MidiClip; return kind === 'control' ? clip.controls[eventId] : clip.pitchBends[eventId]; };
+    expect(event(edited.project)).toMatchObject({ id: eventId, value: 0.5, createdBy: AGENT.id, updatedBy: REVIEWER.id });
+    const undone = applyHistoryPatches(edited.project, edited.inversePatches, REVIEWER, 'Undo event edit', 'undo', edited.patches);
+    expect(event(undone)).toMatchObject({ id: eventId, value: 0.25, createdBy: AGENT.id });
+    const redone = applyHistoryPatches(undone, edited.patches, REVIEWER, 'Redo event edit', 'redo', edited.inversePatches);
+    expect(event(redone)).toMatchObject({ id: eventId, value: 0.5, createdBy: AGENT.id }); validateProjectIntegrity(redone);
+  });
+
+  it('rejects invalid CC edits atomically through schema and reducer', () => {
+    const { project, midi, midiControl } = populatedProject(); const original = structuredClone(project);
+    for (const changes of [{ tick: -1 }, { tick: 0.5 }, { controller: 128 }, { controller: 1.5 }, { value: -0.01 }, { value: 1.01 }, { value: NaN }, { channel: 16 }, { channel: 0.5 }]) {
+      const tx = transaction(project.id, [{ kind: 'midi.control.update', clipId: midi.id, eventId: midiControl.id, changes }], REVIEWER);
+      expect(() => validateTransaction(tx)).toThrow();
+      expect(() => applyProjectTransaction(project, tx, { authenticatedActor: REVIEWER })).toThrow();
+      expect(project).toEqual(original);
+    }
+    const forged = transaction(project.id, [{ kind: 'midi.control.update', clipId: midi.id, eventId: midiControl.id, changes: { id: 'forged' } } as unknown as ProjectOperation], REVIEWER);
+    expect(() => validateTransaction(forged)).toThrow();
+    expect(() => applyProjectTransaction(project, forged, { authenticatedActor: REVIEWER })).toThrow(/Invalid MIDI control changes/);
+  });
+
+  it('rejects stale or missing CC targets without changing the project', () => {
+    const { project, midi, midiControl } = populatedProject(); const original = structuredClone(project);
+    for (const operation of [
+      { kind: 'midi.control.update', clipId: midi.id, eventId: midiControl.id, changes: { value: 0.5 }, expectedRevision: 0 },
+      { kind: 'midi.control.update', clipId: midi.id, eventId: 'missing', changes: { value: 0.5 } },
+    ] as ProjectOperation[]) expect(() => applyProjectTransaction(project, transaction(project.id, [operation], REVIEWER), { authenticatedActor: REVIEWER })).toThrow();
+    expect(project).toEqual(original);
+  });
+
   it('keeps insertion ordering and declared event lifecycles semantically invertible', () => {
     let project = createProject('song', 'MIDI event inverses');
     const track = project.tracks[project.trackOrder[0]];
@@ -114,6 +157,11 @@ describe('MIDI note, control and pitch-bend integrity', () => {
     current = project.clips[midi.id] as MidiClip;
     expect(current.controlOrder).toEqual([laterControl.id, earlierControl.id]);
     expect(current.controls[earlierControl.id]).toMatchObject({ createdBy: AGENT.id, value: 0.75 });
+    const controlCreatedAt = current.controls[earlierControl.id].createdAt;
+    project = commitAndVerifyInverse(project, [{ kind: 'midi.control.update', clipId: midi.id, eventId: earlierControl.id, changes: { tick: 50, controller: 7, value: 0.25, channel: 15 }, expectedRevision: current.revision }], REVIEWER);
+    current = project.clips[midi.id] as MidiClip;
+    expect(current.controlOrder).toEqual([laterControl.id, earlierControl.id]);
+    expect(current.controls[earlierControl.id]).toMatchObject({ createdAt: controlCreatedAt, createdBy: AGENT.id, updatedBy: REVIEWER.id, revision: 1, tick: 50, controller: 7, value: 0.25, channel: 15 });
     project = commitAndVerifyInverse(project, [{ kind: 'midi.control.delete', clipId: midi.id, eventId: laterControl.id, expectedRevision: current.revision }], REVIEWER);
     current = project.clips[midi.id] as MidiClip;
     expect(current.controls[laterControl.id]).toBeUndefined();

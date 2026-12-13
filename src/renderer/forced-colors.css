@@ -1,0 +1,50 @@
+@media (forced-colors: active) {
+  :root {
+    color-scheme: light dark;
+    --bg: Canvas; --panel: Canvas; --panel-2: Canvas; --panel-3: Canvas;
+    --line: ButtonText; --line-soft: GrayText;
+    --text: CanvasText; --muted: CanvasText; --quiet: CanvasText;
+    --purple: Highlight; --purple-bright: Highlight; --teal: CanvasText;
+    --pink: CanvasText; --amber: CanvasText; --danger: CanvasText;
+  }
+  button { border: 1px solid ButtonText; box-shadow: none; }
+  button[aria-pressed="true"], button[aria-selected="true"] {
+    forced-color-adjust: none;
+    color: HighlightText !important; background: Highlight !important; border-color: Highlight !important;
+  }
+  button:disabled, button[aria-disabled="true"] {
+    forced-color-adjust: none; color: GrayText !important; background: Canvas !important; border-color: GrayText !important; opacity: 1 !important;
+  }
+  :is(button, input, select, textarea, [tabindex]):focus-visible { outline: 2px solid Highlight !important; outline-offset: 2px; }
+  .dock-resizer:focus-visible { outline-offset: -1px; forced-color-adjust: none; background: Highlight; }
+  .document-tab .tab-close { opacity: 1; }
+  .arrangement-clip { border-color: CanvasText; background: Canvas; box-shadow: none; }
+  .arrangement-clip.selected, .track-header.selected, .arrangement-section.selected, .arrangement-marker.selected {
+    outline: 2px dashed Highlight; outline-offset: -2px; box-shadow: none;
+  }
+  .arrangement-clip.human-protected { border-style: dashed; }
+  .arrangement-clip.muted, .track-lane.collapsed, .clip-waveform { opacity: 1; }
+  .piano-note, .automation-point, .midi-event-graph button {
+    forced-color-adjust: none; background: CanvasText; border-color: CanvasText; box-shadow: none;
+  }
+  .piano-note { opacity: 1 !important; }
+  .piano-note.selected, .automation-point.selected, .midi-event-graph button.selected { background: Highlight; border-color: HighlightText; }
+  .piano-keys > div { forced-color-adjust: none; background: Canvas; border-color: CanvasText; }
+  .piano-keys > div.black::after { forced-color-adjust: none; background: CanvasText; box-shadow: none; }
+  .piano-keys span { color: CanvasText; }
+  .piano-keys > .black span { forced-color-adjust: none; color: Canvas; }
+  .clip-waveform i, .audio-detail-wave > i, .sampler-waveform-bars > i, .measured-waveform i, .midi-preview i, .analysis-card.spectrum i,
+  .velocity-bar > span, .playhead-line, .playhead-head > i, .audio-fade-range, .section-range {
+    forced-color-adjust: none; background: CanvasText !important; opacity: 1;
+  }
+  .velocity-bar.selected > span { background: Highlight !important; }
+  .automation-preview, .automation-graph, .midi-event-graph svg { forced-color-adjust: none; }
+  .automation-preview polyline, .automation-graph polyline, .midi-event-graph polyline { stroke: CanvasText; }
+  .automation-grid-line { stroke: GrayText; }
+  .automation-grid-line.major { stroke: CanvasText; }
+  .channel-meter > i { forced-color-adjust: none; background: CanvasText; }
+  .modal-backdrop::backdrop { forced-color-adjust: none; background: Canvas; opacity: .85; backdrop-filter: none; }
+  .new-project-dialog, .agent-connect-dialog, .toast { border-color: CanvasText; box-shadow: none; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: Canvas; }
+  ::-webkit-scrollbar-thumb { background: ButtonText; border-color: Canvas; }
+}

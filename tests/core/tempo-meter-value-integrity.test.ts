@@ -43,6 +43,22 @@ function commitAndVerifyInverse(project: AIMuseProject, operations: ProjectOpera
 }
 
 describe('tempo and meter declared-value integrity', () => {
+  it.each(['tempo', 'meter'] as const)('requires a guarded %s upsert target to exist, while retaining deliberate unguarded insertion', kind => {
+    const base = createProject('song'); const tempoEvent = tempo(480, 120); const meterEvent = meter(480, 4);
+    const ready = applyProjectTransaction(base, transaction(base.id, [{ kind: 'tempo.upsert', event: tempoEvent }, { kind: 'meter.upsert', event: meterEvent }], AGENT)).project;
+    const event = kind === 'tempo' ? tempoEvent : meterEvent;
+    const removed = applyProjectTransaction(ready, transaction(ready.id, [{ kind: kind === 'tempo' ? 'tempo.delete' : 'meter.delete', eventId: event.id, expectedRevision: 0 }], REVIEWER)).project; const before = structuredClone(removed);
+    const guarded: ProjectOperation = kind === 'tempo' ? { kind: 'tempo.upsert', event: tempoEvent, expectedRevision: 0 } : { kind: 'meter.upsert', event: meterEvent, expectedRevision: 0 };
+    expect(() => applyProjectTransaction(removed, transaction(removed.id, [{ kind: 'track.update', trackId: removed.trackOrder[0], changes: { gainDb: -9 }, expectedRevision: 0 }, guarded], AGENT))).toThrow(/no longer exists/); expect(removed).toEqual(before);
+    const neverObserved: ProjectOperation = kind === 'tempo' ? { kind: 'tempo.upsert', event: tempo(960, 120), expectedRevision: 0 } : { kind: 'meter.upsert', event: meter(960, 4), expectedRevision: 0 };
+    expect(() => applyProjectTransaction(removed, transaction(removed.id, [neverObserved], AGENT))).toThrow(/no longer exists/);
+    const malformed: ProjectOperation = kind === 'tempo' ? { ...guarded, kind: 'tempo.upsert', event: { ...tempoEvent, bpm: 401 } } : { ...guarded, kind: 'meter.upsert', event: { ...meterEvent, denominator: 3 } as unknown as TimeSignatureEvent };
+    expect(() => applyProjectTransaction(removed, transaction(removed.id, [malformed], AGENT))).toThrow(/invalid/i);
+    const unguarded: ProjectOperation = kind === 'tempo' ? { kind: 'tempo.upsert', event: tempoEvent } : { kind: 'meter.upsert', event: meterEvent };
+    const inserted = applyProjectTransaction(removed, transaction(removed.id, [unguarded], AGENT)); expect(kind === 'tempo' ? inserted.project.tempoEvents[event.id] : inserted.project.timeSignatureEvents[event.id]).toMatchObject({ id: event.id, revision: 0, updatedBy: AGENT.id });
+    expect(semanticProject(applyHistoryPatches(inserted.project, inserted.inversePatches, AGENT, 'Undo insertion', 'undo'))).toEqual(semanticProject(removed));
+  });
+
   it('preserves chronological anchors, attribution and semantic inverses across upsert lifecycles', () => {
     let project = createProject('song', 'Tempo/meter lifecycles');
     const valueTempo = tempo(960, 120);

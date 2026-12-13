@@ -1,0 +1,71 @@
+import { comparisonModes } from '../fixtures/comparison-modes';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createId, entityBase, HUMAN_ACTOR, nowIso, type Marker, type ProjectOperation, type ProjectTransaction } from '@aimuse/core';
+import { HumanVariantComparisonSummarySchema, type HumanVariantComparison } from '../../src/common/human-variants';
+import { AudioEngineController } from '../../src/main/audio-engine';
+import { RecoveryJournal } from '../../src/main/journal';
+import { ProjectService } from '../../src/main/project-service';
+import { TransactionTraceStore } from '../../src/main/trace-store';
+
+type Values = Pick<Marker, 'name' | 'kind' | 'color' | 'tick' | 'endTick'>;
+type Row = { markerId: string; branchChange: 'unchanged' | 'added' | 'removed' | 'changed'; mainChange: 'unchanged' | 'added' | 'removed' | 'changed'; conflict: boolean; values: { base: Values | null; main: Values | null; variant: Values | null } };
+type Comparison = HumanVariantComparison & { markerChanges?: Row[] };
+const original: Values = { name: 'Original marker', kind: 'marker', color: '#22d3ee', tick: 0 };
+const alternatives = { name: [' A <img src=x> 🙂 ', 'Other name'], kind: ['region', 'cue'], color: ['#123456', '#abcdef'], tick: [17, 31], endTick: [240, 480] } as const;
+const fields = ['name', 'kind', 'color', 'tick', 'endTick'] as const;
+const cases = comparisonModes(fields, (['branch-only', 'main-only', 'converged', 'different'] as const));
+
+describe('human comparison captures detached marker identity and safe values', () => {
+  let root: string; let audio: AudioEngineController; let journal: RecoveryJournal; let projects: ProjectService; let projectId: string; let markerId: string;
+  const evidenceRoot = process.env.AIMUSE_VARIANT_MARKER_EVIDENCE_DIR;
+  beforeEach(async () => {
+    if (evidenceRoot) await mkdir(evidenceRoot, { recursive: true }); root = await mkdtemp(join(evidenceRoot ?? tmpdir(), 'variant-markers-')); audio = new AudioEngineController(); vi.spyOn(audio, 'start').mockRejectedValue(new Error('Native engine start is outside this source fixture.')); journal = new RecoveryJournal(join(root, 'recovery')); projects = new ProjectService({ appVersion: 'test', checkpointRoot: join(root, 'checkpoints'), journal, trace: new TransactionTraceStore(join(root, 'traces')), audio }); await projects.initialize(); projectId = projects.getActiveProjectId()!; const marker = newMarker('Original marker'); markerId = marker.id; expect(await projects.apply(transaction([{ kind: 'marker.add', marker }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' });
+  });
+  afterEach(async () => { expect(audio.start).not.toHaveBeenCalled(); await audio.stop(); vi.restoreAllMocks(); if (!evidenceRoot) await rm(root, { recursive: true, force: true }); });
+  function newMarker(name: string): Marker { return { ...entityBase('marker', HUMAN_ACTOR), ...original, name }; }
+  function transaction(operations: ProjectOperation[]): ProjectTransaction { return { id: createId('tx'), clientOperationId: createId('op'), projectId, actor: HUMAN_ACTOR, label: 'Captured marker fixture', createdAt: nowIso(), checkpointPolicy: 'none', operations }; }
+  function update(changes: Partial<Values>): ProjectOperation { return { kind: 'marker.update', markerId, changes }; }
+  function request(variantId: string) { const project = projects.getProject(projectId)!; const variant = project.variants[variantId]; return { action: 'compare', expectedProject: { projectId, createdAt: project.createdAt, revision: project.revision }, expectedVariant: { variantId, createdAt: variant.createdAt, revision: variant.revision, status: 'active', baseCheckpointId: variant.baseCheckpointId, snapshotAssetId: variant.snapshotAssetId, projectRevision: variant.projectRevision } }; }
+  async function compare(variantId: string): Promise<Comparison> { const response = await projects.manageHumanVariants(request(variantId)); expect(response.kind).toBe('comparison'); if (response.kind !== 'comparison') throw new Error('Expected human comparison.'); expect(HumanVariantComparisonSummarySchema.safeParse(response.comparison).success).toBe(true); return response.comparison; }
+  async function bytes() { const values: Record<string, string> = {}; for (const asset of Object.values(projects.getProject(projectId)!.assets)) if (asset.kind === 'checkpoint') values[asset.id] = createHash('sha256').update(await readFile(projects.getAssetSource(projectId, asset.id)!)).digest('hex'); return values; }
+  async function readOnly(variantId: string) { const before = structuredClone(projects.getProject(projectId)); const snapshots = await bytes(); const core = await projects.compareBranch(variantId); const prepare = vi.spyOn(audio, 'prepareProject'); const append = vi.spyOn(journal, 'appendTransaction'); const human = await compare(variantId); const { textChanges: _text, orderChanges: _orders, trackChanges: _tracks, clipChanges: _clips, markerChanges: _markers } = human; expect({ variantId: human.variantId, changes: human.changes, rootChanges: human.rootChanges, comparisonCapture: human.comparisonCapture, conflicts: human.conflicts }).toEqual(core); expect(_text).toEqual({}); expect(_orders === undefined || typeof _orders === 'object').toBe(true); expect(_tracks === undefined || Array.isArray(_tracks)).toBe(true); expect(_clips === undefined || Array.isArray(_clips)).toBe(true); expect(_markers === undefined || Array.isArray(_markers)).toBe(true); expect(projects.getProject(projectId)).toEqual(before); expect(await bytes()).toEqual(snapshots); expect(prepare).not.toHaveBeenCalled(); expect(append).not.toHaveBeenCalled(); return human; }
+  function row(human: Comparison, id = markerId) { return human.markerChanges?.find(value => value.markerId === id); }
+
+  it.each(cases)('captures %s for %s and retains whole-marker flags', async (field, mode) => {
+    const { variantId } = await projects.createBranch(projectId, 'Marker values'); const [a, b] = alternatives[field]; if (mode !== 'main-only') expect(await projects.applyBranch(variantId, transaction([update({ [field]: a })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); if (mode !== 'branch-only') expect(await projects.apply(transaction([update({ [field]: mode === 'different' ? b : a })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const human = await readOnly(variantId); expect(row(human)).toEqual({ markerId, branchChange: mode === 'main-only' ? 'unchanged' : 'changed', mainChange: mode === 'branch-only' ? 'unchanged' : 'changed', conflict: mode === 'different', values: { base: original, main: mode === 'branch-only' ? original : { ...original, [field]: mode === 'different' ? b : a }, variant: mode === 'main-only' ? original : { ...original, [field]: a } } }); expect(human.conflicts.includes(`markers.${markerId}`)).toBe(mode === 'different'); if (mode === 'main-only') expect(human.changes.markers).toEqual({ added: 0, removed: 0, changed: 0 });
+  });
+  it.each(['branch-only', 'main-only'] as const)('retains an added %s marker with explicit absent sides', async mode => {
+    const { variantId } = await projects.createBranch(projectId, 'Added marker'); const marker = newMarker('Added'); const tx = transaction([{ kind: 'marker.add', marker }]); expect(await (mode === 'branch-only' ? projects.applyBranch(variantId, tx, HUMAN_ACTOR) : projects.apply(tx, HUMAN_ACTOR))).toMatchObject({ status: 'committed' }); const values = { ...original, name: 'Added' }; expect(row(await readOnly(variantId), marker.id)).toEqual({ markerId: marker.id, branchChange: mode === 'branch-only' ? 'added' : 'unchanged', mainChange: mode === 'main-only' ? 'added' : 'unchanged', conflict: false, values: { base: null, main: mode === 'main-only' ? values : null, variant: mode === 'branch-only' ? values : null } });
+  });
+  it.each(['branch-only', 'main-only'] as const)('retains a removed %s marker with explicit absent sides', async mode => {
+    const { variantId } = await projects.createBranch(projectId, 'Removed marker'); const tx = transaction([{ kind: 'marker.delete', markerId }]); expect(await (mode === 'branch-only' ? projects.applyBranch(variantId, tx, HUMAN_ACTOR) : projects.apply(tx, HUMAN_ACTOR))).toMatchObject({ status: 'committed' }); expect(row(await readOnly(variantId))).toEqual({ markerId, branchChange: mode === 'branch-only' ? 'removed' : 'unchanged', mainChange: mode === 'main-only' ? 'removed' : 'unchanged', conflict: false, values: { base: original, main: mode === 'main-only' ? null : original, variant: mode === 'branch-only' ? null : original } });
+  });
+  it('omits metadata-only equal marker updates', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'Metadata only'); expect(await projects.applyBranch(variantId, transaction([update({ name: original.name })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect((await readOnly(variantId)).markerChanges).toBeUndefined();
+  });
+  it('returns detached marker frames without changing canonical content or snapshots', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'Detached markers'); expect(await projects.applyBranch(variantId, transaction([update({ name: 'Other name', endTick: 480 })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const before = structuredClone(projects.getProject(projectId)); const branch = structuredClone(await projects.getBranch(variantId)); const core = await projects.compareBranch(variantId); const snapshots = await bytes(); const value = row(await compare(variantId))!; const saved = structuredClone(value); value.values.base!.name = 'External'; value.values.main!.tick = 999; value.values.variant!.endTick = 1000; value.markerId = 'outside'; expect(projects.getProject(projectId)).toEqual(before); expect(await projects.getBranch(variantId)).toEqual(branch); expect(await projects.compareBranch(variantId)).toEqual(core); expect(await bytes()).toEqual(snapshots); expect(row(await compare(variantId))).toEqual(saved);
+  });
+  it('retains all 123 added marker identities without pagination truncation', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'All markers'); const markers = Array.from({ length: 123 }, (_, index) => ({ ...newMarker(`Marker ${index}`), tick: index * 960 })); expect(await projects.applyBranch(variantId, transaction(markers.map(marker => ({ kind: 'marker.add', marker }))), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const human = await readOnly(variantId); expect(human.markerChanges).toHaveLength(123); expect(human.markerChanges!.map(value => value.markerId)).toEqual(markers.map(marker => marker.id)); expect(human.markerChanges!.at(-1)?.values.variant).toEqual({ ...original, name: 'Marker 122', tick: 122 * 960 }); expect(Object.keys(await projects.compareBranch(variantId)).sort()).toEqual(['variantId', 'changes', 'rootChanges', 'comparisonCapture', 'conflicts'].sort());
+  });
+  it('retains equal marker names as distinct identities', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'Equal names'); const markers = [newMarker('Equal marker'), newMarker('Equal marker')]; expect(await projects.applyBranch(variantId, transaction(markers.map(marker => ({ kind: 'marker.add', marker }))), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const human = await readOnly(variantId); expect(human.markerChanges!.map(value => value.markerId)).toEqual(markers.map(marker => marker.id)); expect(human.markerChanges!.map(value => value.values.variant!.name)).toEqual(['Equal marker', 'Equal marker']);
+  });
+  it('preserves schema-limit literal names and exact large ranges', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'Literal range'); const prefix = '<img src=x> &🙂 '; const name = prefix + '界'.repeat(200 - prefix.length); expect(name.length).toBe(200); const values: Values = { name, kind: 'region', color: '#abcdef', tick: 9007199254730000, endTick: 9007199254740000 }; expect(await projects.applyBranch(variantId, transaction([update(values)]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect(row(await readOnly(variantId))?.values).toEqual({ base: original, main: original, variant: values });
+  });
+  it('preserves an unset end tick separately from an absent marker', async () => {
+    expect(await projects.apply(transaction([update({ endTick: 480 })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const base = { ...original, endTick: 480 }; const { variantId } = await projects.createBranch(projectId, 'Unset end'); const replacement = structuredClone(projects.getProject(projectId)!.markers[markerId]); delete replacement.endTick; expect(await projects.applyBranch(variantId, transaction([{ kind: 'marker.delete', markerId }, { kind: 'marker.add', marker: replacement }]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect(row(await readOnly(variantId))?.values).toEqual({ base, main: base, variant: original });
+  });
+  it('preserves an empty recorded color without filling a default', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'Empty color'); expect(await projects.applyBranch(variantId, transaction([update({ color: '' })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect(row(await readOnly(variantId))?.values.variant).toEqual({ ...original, color: '' });
+  });
+  it('retains a whole-marker conflict for disjoint name and position edits', async () => {
+    const { variantId } = await projects.createBranch(projectId, 'Disjoint marker'); expect(await projects.applyBranch(variantId, transaction([update({ name: 'Other name' })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); expect(await projects.apply(transaction([update({ tick: 31 })]), HUMAN_ACTOR)).toMatchObject({ status: 'committed' }); const human = await readOnly(variantId); expect(row(human)).toMatchObject({ branchChange: 'changed', mainChange: 'changed', conflict: true }); expect(human.conflicts).toContain(`markers.${markerId}`);
+  });
+});

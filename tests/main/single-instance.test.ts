@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateShowRequest, parseSecondInstanceRequest, parseStartupRequest, shouldAcceptQuit, shouldAcceptShow, shouldInitializePrimary, shouldStartInBackground } from '../../src/main/single-instance';
+import { evaluateShowRequest, parseSecondInstanceRequest, parseStartupRequest, shouldAcceptQuit, shouldAcceptShow, shouldInitializePrimary, shouldStartInBackground, shouldStartMcp } from '../../src/main/single-instance';
 
 const CURRENT = '11111111-1111-4111-8111-111111111111';
 const RECYCLED = '22222222-2222-4222-8222-222222222222';
@@ -8,6 +8,15 @@ const OTHER_PROFILE = 'B'.repeat(64);
 const REQUEST = '33333333-3333-4333-8333-333333333333';
 
 describe('instance-bound single-instance commands', () => {
+  it('uses the CLI for headless engines and preserves explicit MCP compatibility launches', () => {
+    expect(shouldStartMcp(['--headless'])).toBe(false);
+    expect(shouldStartMcp(['--headless', '--with-mcp'])).toBe(true);
+    expect(shouldStartMcp(['--headless', '--write-mcp-connection=/fixture'])).toBe(true);
+    expect(shouldStartMcp([])).toBe(true);
+    expect(shouldStartMcp(['--no-mcp'])).toBe(false);
+    expect(() => shouldStartMcp(['--no-mcp', '--with-mcp'])).toThrow('Conflicting');
+  });
+
   it('carries the requested engine instance with a quit command', () => {
     expect(parseStartupRequest(['--headless'])).toEqual({ command: 'headless', instanceId: undefined, profileId: undefined, showRequestId: undefined });
     expect(parseStartupRequest(['--quit-engine', `--quit-engine-instance=${CURRENT}`])).toEqual({ command: 'quit-engine', instanceId: CURRENT, profileId: undefined, showRequestId: undefined });

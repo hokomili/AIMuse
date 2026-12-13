@@ -53,6 +53,9 @@ describe('packaged Playwright output isolation', () => {
       workspace,
       environment: {
         [FORMAL_RUN_ROOT_ENV]: formalRunRoot,
+        AIMUSE_FORGE_OUT_DIR: join(formalRunRoot, 'package-output'),
+        AIMUSE_PACKAGE_SUBJECT_MANIFEST: '',
+        AIMUSE_PACKAGE_SUBJECT_MANIFEST_SHA256: '',
         [RENDERER_OUTPUT_ENV]: join(workspace, 'test-results', 'renderer-outside'),
       },
     })).toThrow(/strict descendant/u);
@@ -63,6 +66,20 @@ describe('packaged Playwright output isolation', () => {
     expect(packagedE2ePathsOverlap(output, 'c:\\aimuse\\TEST-RESULTS\\PLAYWRIGHT\\run-01', 'win32')).toBe(true);
     expect(packagedE2ePathsOverlap(output, 'c:\\aimuse\\test-results\\playwright\\RUN-01\\nested', 'win32')).toBe(true);
     expect(packagedE2ePathsOverlap(output, 'C:\\AIMuse\\test-results\\luna-high\\run-01', 'win32')).toBe(false);
+  });
+
+  it('honors an explicit narrow maintainer renderer output without inventing a formal binding', async () => {
+    const workspace = await temporaryWorkspace();
+    const outputDir = join(workspace, 'test-results', 'maintainer-owned', 'renderer');
+    expect(resolveRendererOutputSelection({ workspace, environment: { [RENDERER_OUTPUT_ENV]: outputDir } })).toEqual({ outputDir, formalRunRoot: undefined });
+    expect(resolveRendererOutputSelection({ workspace, environment: {} }).outputDir).toBe(join(workspace, 'test-results', 'renderer-headless'));
+  });
+
+  it('refuses broad, nonabsolute and preserved-formal maintainer renderer targets', async () => {
+    const workspace = await temporaryWorkspace();
+    for (const outputDir of [workspace, join(workspace, 'test-results')]) expect(() => resolveRendererOutputSelection({ workspace, environment: { [RENDERER_OUTPUT_ENV]: outputDir } })).toThrow(/strict descendant/u);
+    expect(() => resolveRendererOutputSelection({ workspace, environment: { [RENDERER_OUTPUT_ENV]: 'relative' } })).toThrow(/absolute/u);
+    expect(() => resolveRendererOutputSelection({ workspace, environment: { [RENDERER_OUTPUT_ENV]: join(workspace, 'test-results', 'luna-high', 'old-run') } })).toThrow(/preserved formal/u);
   });
 
   it('fails closed for broad targets and any overlap with a declared formal root or its parent', async () => {
@@ -102,7 +119,7 @@ describe('packaged Playwright output isolation', () => {
     const external = await realpath(await mkdtemp(join(await realpath(tmpdir()), 'aimuse-playwright-external-')));
     createdRoots.push(external);
     const alias = join(workspace, 'test-results', 'playwright', 'alias');
-    await symlink(external, alias, 'dir');
+    await symlink(external, alias, process.platform === 'win32' ? 'junction' : 'dir');
 
     expect(() => resolvePackagedE2eOutputSelection({
       workspace,
@@ -112,10 +129,12 @@ describe('packaged Playwright output isolation', () => {
 
   it('preserves sibling evidence and a nested luna-high run through the real Playwright selection and cleanup path', async () => {
     const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const fixtureParent = await mkdtemp(join(repositoryRoot, 'test-results', 'playwright-isolation-fixture-'));
+    const formalParent = join(repositoryRoot, 'test-results', 'luna-high');
+    await mkdir(formalParent, { recursive: true });
+    const fixtureParent = await mkdtemp(join(formalParent, 'playwright-isolation-fixture-'));
     createdRoots.push(fixtureParent);
     const siblingEvidence = join(fixtureParent, 'prior-evidence', 'immutable-preflight.json');
-    const formalRunRoot = join(fixtureParent, 'luna-high', '20260809T150538Z-macos-level2');
+    const formalRunRoot = join(fixtureParent, 'run');
     const formalLog = join(formalRunRoot, 'automation.log');
     const uniqueName = `cleanup-${process.pid}-${Date.now()}`;
     const outputDir = join(repositoryRoot, 'test-results', 'playwright', uniqueName);
@@ -140,6 +159,9 @@ describe('packaged Playwright output isolation', () => {
         ...process.env,
         [PACKAGED_E2E_OUTPUT_ENV]: outputDir,
         [FORMAL_RUN_ROOT_ENV]: formalRunRoot,
+        AIMUSE_FORGE_OUT_DIR: join(formalRunRoot, 'package-output'),
+        AIMUSE_PACKAGE_SUBJECT_MANIFEST: '',
+        AIMUSE_PACKAGE_SUBJECT_MANIFEST_SHA256: '',
       },
       shell: false,
     });

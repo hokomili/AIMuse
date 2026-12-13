@@ -1,0 +1,33 @@
+@media (max-width: 900px) {
+  .app-shell.compact-layout { grid-template-rows: var(--title-height) var(--transport-height) auto minmax(0, 1fr); }
+  .compact-layout .app-brand { width: 48px; flex-basis: 48px; padding: 0 10px; }
+  .compact-layout .app-brand strong, .compact-layout .app-brand small { display: none; }
+  .compact-layout .document-tabs { overflow-x: auto; overflow-y: hidden; }
+  .compact-layout .transport-toggles { display: flex; }
+  .compact-layout .studio-layout { position: relative; display: block; }
+  .compact-layout .center-workspace { height: 100%; }
+  .compact-layout .left-browser, .compact-layout .right-sidebar { position: absolute; z-index: 40; top: 0; bottom: 0; max-width: calc(100% - 24px); box-shadow: 0 0 20px #0008; }
+  .compact-layout .left-browser { left: 0; width: var(--left-width); }
+  .compact-layout .browser-tabs { min-height: 0; overflow-y: auto; }
+  .compact-layout .right-sidebar { right: 0; width: var(--right-width); }
+  .compact-layout .project-toolbar { min-height: var(--toolbar-height); height: auto; flex-wrap: wrap; padding: 6px 8px; gap: 6px; }
+  .compact-layout .editing-actions { max-width: 100%; flex-wrap: wrap; }
+  .compact-layout .toolbar-spacer { display: none; }
+}
+
+@media (max-width: 900px) {
+  :root { --transport-height: 96px; }
+  .transport-bar { grid-template-columns: auto auto minmax(0, 1fr) auto; grid-template-rows: 1fr 1fr; grid-template-areas: 'history controls position inspector' 'tempo tempo toggles toggles'; gap: 4px; padding: 0 8px; }
+  .history-controls { grid-area: history; }
+  .transport-controls { grid-area: controls; }
+  .position-display { grid-area: position; width: 110px; }
+  .tempo-display { grid-area: tempo; justify-self: start; }
+  .transport-toggles { grid-area: toggles; display: flex; justify-self: end; }
+  .right-toggle { grid-area: inspector; }
+}
+
+@media (max-height: 600px) {
+  .center-workspace { overflow-y: auto; overscroll-behavior-y: contain; }
+  .timeline-shell { flex: 0 0 220px; }
+  .center-workspace:has(> .bottom-dock.collapsed) > .timeline-shell { flex: 1 0 180px; }
+}

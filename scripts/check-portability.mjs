@@ -42,7 +42,7 @@ failures.push(...auditPortablePaths(uniqueFiles));
 const exactFiles = new Set(uniqueFiles);
 const normalizedFiles = new Map(uniqueFiles.map((path) => [portablePathKey(path), path]));
 let relativeImportsChecked = 0;
-const sourceExtension = /\.(?:[cm]?js|[jt]sx?)$/u;
+const sourceExtension = /\.(?:[cm]?js|mts|[jt]sx?)$/u;
 const importPattern = /(?:from\s*|import\s*\(|import\s*)["'](\.\.?\/[^"']+)["']/gu;
 for (const importer of uniqueFiles.filter((path) => sourceExtension.test(path))) {
   const source = await readFile(absolute(importer), 'utf8');

@@ -1,6 +1,6 @@
-# Independent Level 1/2 certification schema
+# Release level certification schemas
 
-`scripts/release-level-certifier.mjs` accepts only schema version 2. The tester must exclusively create the certification JSON below the protected formal run root after cleanup. Extra, missing, or renamed fields are rejected.
+`scripts/release-level-certifier.mjs` accepts schema version 2 for Levels1/2 and the explicitly scoped schema version 3 described below for internal Level3. The following base table describes Levels1/2. The agent running the level must exclusively create the certification JSON below the protected formal run root after cleanup. Extra, missing, or renamed fields are rejected. The field lists match `schemaFields` in `scripts/formal-release-contract.json`. The `independent` in the kind names is historical; there is no separate tester.
 
 The top-level object contains exactly:
 
@@ -11,7 +11,6 @@ The top-level object contains exactly:
 | `level` | `1` or `2`, matching declared inputs |
 | `overall` | `"PASS"` |
 | `startedAt`, `finishedAt` | UTC ISO timestamps; finish must not precede start |
-| `tester` | Exact attribution object described below |
 | `interfaces` | Exact interface object described below |
 | `subject` | Exact caller-held digest object described below |
 | `report` | Owner-private report binding |
@@ -20,7 +19,7 @@ The top-level object contains exactly:
 | `coverageExceptions` | Empty array |
 | `cleanup` | Exact all-true cleanup object |
 
-`tester` contains exactly `role`, `taskId`, `implementationTaskId`, `model`, and `reasoningEffort`. Values are `"independent-tester"`, the tester's distinct task ID, the ID from declared inputs, `"gpt-6-astra"`, and `"high"`. The two task IDs must differ. For future runs, this is Astra/high under the 2026-09-09 user decision. Historical Luna certificates keep their original attribution and originally pinned verifier controls; do not rewrite them to meet the new default. The model switch does not require a current-RC retest.
+There is no `tester` field. Since 2026-12-09 neither the certification nor the declared inputs carry tester, task, model or effort attribution; declared inputs no longer have `implementationTaskId` or `expectedIndependentTester`. Historical GPT-6 Sol/Luna/Astra declarations and certificates keep their original attribution and originally pinned verifier controls, validated against their original source. Do not rewrite them.
 
 `interfaces` contains exactly:
 
@@ -53,4 +52,24 @@ The top-level object contains exactly:
 }
 ```
 
-The tester's `overall: "PASS"` is a disposition, not the release result. The caller separately pins the verifier, witness, and final-certifier bytes. Only the exclusively published `independently-derived-full-level-verification` output may make the final Level 1/2 `PASS` claim.
+The certification's `overall: "PASS"` is a disposition, not the release result. Pin the verifier, witness, and final-certifier bytes separately. Only the exclusively published `independently-derived-full-level-verification` output may make the final Level 1/2 `PASS` claim. That final verification contains exactly `schemaVersion`, `reportKind`, `verdict`, `level`, `certifierSha256`, `source`, `package`, `evidence`, and `limitations`; it has no `tester` field.
+
+## Scoped internal RC schema3
+
+Use [INTERNAL_RC_FORMAL.md](INTERNAL_RC_FORMAL.md) for commands, prerequisites and case meanings. Keep the same exact top-level fields as the base table, with `schemaVersion: 3`, `kind: "aimuse-independent-internal-rc-platform-certification"`, `level: 3` and `overall: "INTERNAL_RC_PLATFORM_PASS"`. Generic PASS, a schema2 certificate, an extra acceptance field or an unrestricted scope is rejected.
+
+Interface/report/findings/cleanup shapes remain exact, and there is no `tester` field. The predeclared `scopeSelection` has no tester task ID. Blocker/P0/P1 arrays and coverageExceptions must be empty; every cleanup value must be true.
+
+The subject has all seven base digests plus exactly:
+
+| Additional subject field | Exact binding |
+| --- | --- |
+| `scopeSelectionSha256` | SHA-256 of stable recursively key-sorted JSON for the complete predeclared selection (`selectionDigest` in release-scope.mjs) |
+| `platformKey` | Selected `darwin-arm64` or `win32-x64` |
+| `packageContentManifestSha256` | Independently verified `packageContent.reference.sha256` |
+| `packageContentEntriesSha256` | Independently reproduced `packageContent.entriesSha256` |
+| `releaseArtifactsManifestSha256` | Independently verified `releaseArtifacts.reference.sha256` |
+
+`cases` must exactly follow `declaredInputs.scopeSelection.requiredCaseIds`: the fixed twenty base cases from `contract.certification["3"].requiredCaseIds`, followed by RC-F-03 only on Windows. Each needs outcome PASS and case-exclusive review evidence covering all required observations. Mandatory failures/skips, missing/reordered/extra cases and recycled evidence cannot pass. The fixed cases, platforms, kinds and exclusions are reproduced by the verifier rather than trusted as caller-selected omissions.
+
+After cleanup the certifier freshly derives automated verification and reproduces full package content, source-pinned bank and all release artifacts. Its schema3 result is `independently-derived-internal-rc-platform-verification` with `verdict: "INTERNAL_RC_PLATFORM_PASS"`: the base final-verification fields plus scopeSelection/releaseArtifacts/packageContent, with no `tester` field. It is a result only for the observed platform. It confers no other platform, unrestricted Level3, stable-v1, signing or public-distribution claim.

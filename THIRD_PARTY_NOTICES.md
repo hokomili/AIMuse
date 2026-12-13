@@ -2,6 +2,8 @@
 
 Original AIMuse source in this repository is offered under the [MIT license](LICENSE). npm dependencies retain their own licenses and must be represented in the release SBOM/notices generated from the exact lockfile.
 
+The MCP Node middleware is pinned to `@modelcontextprotocol/node` 2.1.2 under Apache-2.0. Its shipped license retains the MIT terms for earlier contributions. Preserve the complete package license in generated release notices; this dependency update does not change AIMuse's own license or establish release approval.
+
 Pinned native source inputs are recorded in `native/dependency-lock.json`. The Windows native/package script fetches the exact miniaudio revision for WASAPI; plug-in SDKs and Signalsmith remain disabled until their adapters are implemented:
 
 - CLAP — MIT.

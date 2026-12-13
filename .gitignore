@@ -44,3 +44,8 @@ Thumbs.db
 /identity-03-target.dat
 /identity-04-target.dat
 /identity-05-target.dat
+
+# Agent guides and Claude Code state. The project guide lives one folder up, in ../AGENTS.md.
+/.claude/
+/AGENTS.md
+/CLAUDE.md

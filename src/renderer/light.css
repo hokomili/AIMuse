@@ -1,0 +1,63 @@
+/* The piano keys, note thumbnails and meter faces retain their own color conventions. */
+@media (forced-colors: none) {
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #eef1f4;
+    --panel: #fff;
+    --panel-2: #f4f6f8;
+    --panel-3: #e5eaf0;
+    --line: #cfd6dd;
+    --line-soft: #e3e7ec;
+    --text: #182128;
+    --muted: #485562;
+    --quiet: #586879;
+    --accent: #136846;
+    --ink: #fff;
+    --teal: #007866;
+    --amber: #9a5800;
+    --pink: #ac365d;
+    --danger: #be3243;
+    --tint: #d8f4e5;
+
+    & :is(.titlebar, .project-toolbar, .transport-bar, .bottom-dock, .dock-tabs, .right-sidebar, .left-browser, .timeline-toolbar, .track-header, .editor-actionbar, .inspector, .browser-empty, .transport-controls, .tempo-display, .popover, .right-tabs, .track-list, .document-tab.active) {
+      background: var(--panel); border-color: var(--line); color: var(--text);
+    }
+    & :is(.welcome, .browser-tabs, .timeline-status, .track-lane, .piano-selection-tools, .piano-view-tools, .piano-tool-switch, .track-actions button, .project-mode > span.active, .track-header.master-track, .template-summary, .ruler, .track-headers, .timeline-scroll, .note-grid, .dock-empty, .statusbar) {
+      background: var(--panel-2); color: var(--muted); border-color: var(--line);
+    }
+    & :is(.transport-bar, .project-toolbar, .title-actions, .history-controls, .browser-tabs, .dock-tabs, .right-tabs, .editor-actionbar, .piano-view-tools, .piano-selection-tools, .track-actions, .timeline-tools) button:not(.primary, .transport-play, .active, [aria-pressed="true"]) { color: var(--muted); }
+    & :is(.command-search input, .tempo-display strong, .tempo-display input, .document-tab.active, .time-display, .position-display strong, .track-identity strong, .mixer-strip strong, .device-card-title strong, .audio-export-options > strong, .app-brand strong, .new-project-dialog h2, .editor-actionbar strong, .track-name, .start-actions h1) { color: var(--text); }
+    & :is(.document-tab, .new-project-dialog > p, .new-project-dialog > label, .agent-connect-dialog > p, .audio-export-options label, .agent-session, .timeline-position) { color: var(--muted); }
+    & :is(.new-project-dialog, .commands, .agent-connect-dialog, .popover, .browser-empty, .phrase-start button) { border-color: var(--line); }
+    & :is(.modal-backdrop, .inspector, .right-sidebar, .left-browser, .transport-bar, .popover, .editor-actionbar, .piano-view-tools) :is(input:not([type="checkbox"], [type="range"], [type="color"]), select, textarea) { background: var(--panel-2); color: var(--text); border-color: var(--line); }
+    & .command-search input { background: transparent; }
+    & :is(.browser-tabs, .right-tabs, .transport-toggles, .timeline-tools, .history-controls, .dock-tabs, .piano-tool-switch, .right-toggle) :is(button.active, button[aria-pressed="true"]), & :is(.browser-empty button, .section-heading button, .commands [aria-selected="true"], .track-header.selected, .track-lane.selected) { color: var(--accent); background: var(--tint); }
+    & .commands [aria-selected="true"] span { color: var(--accent); }
+    & :is(.title-actions, .project-toolbar, .dock-tabs, .document-tabs, .right-tabs, .browser-tabs, .track-actions, .timeline-tools, .popover) button:not(.primary):hover { background: var(--panel-3); color: var(--text); }
+    & :is(button.primary, .project-toolbar button.primary, .phrase-start button:first-child, .transport-controls .transport-play, .brand-mark) { background: var(--accent); color: var(--ink); }
+    & :is(button.primary, .project-toolbar button.primary, .phrase-start button:first-child):hover { background: #0b5035; color: white; }
+    & .track-lane:nth-child(even):not(.selected) { background: var(--panel); }
+    & :is(.snap-grid, .note-grid-time, .note-grid-pitch) { border-color: var(--line-soft); }
+    & :is(.bar-grid, .note-grid .note-grid-time.quarter, .piano-bar) { border-color: var(--line); }
+    & .note-grid-pitch.natural-key { background: #fff; }
+    & .arrangement-clip { background: color-mix(in srgb, var(--clip-color) 22%, white); }
+    & .midi-preview i { background: color-mix(in srgb, var(--clip-color) 62%, #142331); }
+    & .piano-note { background: #a4a2ff; border-color: #746de8; }
+    & .piano-note.selected { background: #67dca1; border-color: var(--accent); }
+    & :is(.section-header, .section-lanes, .mixer-strip, .device-card, .device-card-title, .deliverable-card, .velocity-lane, .timeline-corner, .agent-row, .mixer-strip.master, .agent-policy, .agent-setup-result, .engine-connection, .audio-export-options, .midi-event-toolbar) {
+      background: var(--panel-2); border-color: var(--line); color: var(--text);
+    }
+    & :is(.mixer-strip, .deliverable-grid, .deliverable-text, .midi-note-properties, .snap-control, .piano-view-tools, .device-card, .clip-properties, .automation-editor, .audio-source-controls, .midi-event-toolbar, .variants-dialog, .inspector) :is(input:not([type="range"],[type="color"],[type="checkbox"]), select, output),
+    & :is(.piano-view-tools, .midi-note-properties, .mixer-buttons, .mixer-inserts, .automation-editor, .editor-actionbar, .deliverable-preview, .device-card-title) button:not([aria-pressed="true"], .active, .automation-point),
+    & .deliverable-card header input {
+      background: var(--panel); color: var(--text); border-color: var(--line);
+    }
+    & :is(.deliverable-hint, .deliverable-toggle, .deliverable-toggle small, .deliverable-grid label, .deliverable-grid label em, .deliverable-text, .midi-note-hint, .section-header, .velocity-title, .device-parameter-pages, .ruler-bar > span, .velocity-lane > span, .engine-readouts) { color: var(--muted); }
+    & .deliverable-card header > span { background: var(--tint); color: var(--accent); }
+    & :is(.ruler-bar, .ruler-bar > i, .midi-note-properties, .track-header, .track-lane, .piano-keys, .section-header, .editor-actionbar) { border-color: var(--line); }
+    & .velocity-bar.selected > span { background: var(--accent); }
+    & .sound-print { filter: brightness(.72) saturate(1.5); }
+    & .modal-backdrop { background: #1a263941; }
+    & .modal-backdrop::backdrop { background: #1a263925; }
+  }
+}

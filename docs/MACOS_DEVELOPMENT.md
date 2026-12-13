@@ -4,20 +4,17 @@ AIMuse supports a native macOS development lane for the DAW, deterministic media
 
 ## Canonical bootstrap and verification
 
-Use Node 24 from `.nvmrc` and a supported CMake/AppleClang toolchain:
+Put Node 24 from `.nvmrc` on PATH (for example with `nvm install` and `nvm use`) and use plain npm, with a supported CMake/AppleClang toolchain. If npm might pick another Node, run it as `node scripts/npm-node24.mjs <npm args>` instead. Run `npm ci` only on a fresh checkout or after `package-lock.json` changes:
 
 ```sh
-nvm install
-nvm use
+node --version
 npm ci
-npm test
-npm run verify:macos
-npm run verify
+npm run test:plan
 ```
 
-`verify:macos` is a host-specific lane: it runs the macOS preflight, portability check, TypeScript/ESLint, the Darwin Vitest partition, and native CTest. It is not a notarization or release certificate. `verify` is the complete launch-free Node gate and includes the headless renderer browser suite.
+For edits, use `npm run verify` with the relevant files. Pull requests use `verify:macos:affected` against the base commit. Manual dispatch runs the complete host-specific `verify:macos` lane. This runs the macOS preflight, portability check, TypeScript/ESLint, the Darwin Vitest partition, and native CTest. It is not a notarization or release certificate. `verify:all` runs typecheck, lint and platform Vitest. For a browser interaction, request `npm run test:ui -- <spec>:<line>` separately.
 
-Run device, codec, Electron, or packaged-app gates only from a separately authorized real logged-in user session. A filesystem-sandbox failure is not device, codec, window, signing, or package evidence.
+Run device, codec, Electron, or packaged-app gates from a real logged-in user session. If your environment blocks GUI or process inspection, run that step outside the sandbox. A filesystem-sandbox failure is not device, codec, window, signing, or package evidence.
 
 ## Native audio and architecture
 
@@ -34,6 +31,10 @@ The CoreAudio smoke is bounded real-device evidence only. Physical device hot-pl
 
 ## Development package
 
+Under the September 28 storage decision, use one reusable host-architecture app, `AIMuse-darwin-<arch>/AIMuse.app`, in the development slot, shared across worktrees and separate from the immutable consumer lock. The slot defaults to `~/Library/Caches/AIMuse/development`; `git config aimuse.macDevelopmentSlot <absolute directory outside the checkout>` moves it for the repository and its worktrees. An empty slot is valid. Stop its owned sessions before replacement; do not create dated development copies or archives. The normal output/architecture guards reject alternatives; formal pre-RC packages retain their explicitly isolated evidence roots. See [DEVELOPMENT.md](DEVELOPMENT.md).
+
+Formal Computer Use testing is part of the pre-RC test, which the developing agent runs itself, with no subagents and no duplicate runs. Focused maintainer checks are allowed at any time.
+
 `npm run package` builds the native assets for the requested architecture, copies them into the app, removes unused macOS privacy strings, flips the hardened Electron fuse set, and signs the bundle. Without `AIMUSE_MACOS_SIGN_IDENTITY` the package is ad-hoc development evidence and enables the development-only library-validation exception Electron needs. With an explicit identity it uses the stricter entitlement files. The current entitlements contain Electron JIT requirements and app audio-input permission only; they contain no Keychain access group or protected-storage entitlement.
 
 The package verifier requires the expected architecture, bundle identity, static `LSUIElement` background bootstrap, ASAR integrity, native resources, signature structure, and fuse values. `EnableCookieEncryption` is intentionally disabled because AIMuse has no persistent browser-secret contract. The other hardened fuses remain fail-closed, including no RunAsNode, NODE_OPTIONS, inspector arguments, external app loading, or ASAR-integrity bypass.
@@ -48,6 +49,6 @@ A formal QA controller may still explicitly request an absolute `--write-mcp-con
 
 ## Evidence and claims
 
-Historical exact-subject macOS Level 2 results remain evidence only for the bytes they certified. They do not certify this changed checkpoint. The current locally prepared ad-hoc package has its own immutable verifier, exact installed bridge, device-free native protocol and stdio-client headless evidence; it is not a formal Level 2/3 result.
+Historical exact-subject macOS Level 2 results remain evidence only for the bytes they certified. They do not certify later source or packages. A locally prepared ad-hoc package with its own immutable verifier, exact installed bridge, device-free native protocol and stdio-client headless evidence is still not a formal Level 2/3 result.
 
 The later presentation lifecycle used one Computer Use-visible packaged editor and observed the exact packaged CoreAudio helper connected in shared mode; it did not exercise playback/recording quality, microphone input, physical MIDI, hot-plug, or device fault recovery. Real signing identity, Gatekeeper, notarization, stapling, updater and distribution paths remain unexercised. The earlier device-free headless engine used the exact packaged ASAR in a separate copy whose audio helper was non-executable and whose ad-hoc envelope was refreshed; the exact relocated package itself supplied the bridge and alias-negative evidence.

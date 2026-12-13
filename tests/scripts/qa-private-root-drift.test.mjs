@@ -162,7 +162,8 @@ function darwinStatusDependencies(files, overrides = {}) {
   const probeMcpAuthentication = vi.fn(async () => ({ verified: true, httpStatus: 400, result: 'initialization_required' }));
   return {
     platform: 'darwin',
-    assertPrivateRoot: (options) => assertOwnerPrivateRoot(options, { platform: 'darwin' }),
+    // Simulate the Darwin process probe while retaining host filesystem semantics.
+    assertPrivateRoot: process.platform === 'win32' ? safeGuard(files.root) : (options) => assertOwnerPrivateRoot(options, { platform: 'darwin' }),
     hashExecutable: vi.fn(async () => HASH),
     verifyPackageSubject,
     inspectProcess,

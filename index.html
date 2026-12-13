@@ -5,9 +5,21 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: data: aimuse:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AIMuse</title>
+    <style>
+      .editor-startup { position: absolute; inset: 0; box-sizing: border-box; overflow: auto; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 12px; padding: 32px; background: #090a0f; color: #e8e8f0; font: 14px/1.6 system-ui, sans-serif; }
+      .editor-startup h1 { margin: 0; font-size: 24px; line-height: 1.3; }
+      .editor-startup p { max-width: 62ch; margin: 0; }
+      .editor-startup a { display: inline-block; padding: 8px 14px; border: 1px solid #9380bb; border-radius: 6px; background: #302640; color: #f3eaff; font-weight: 600; text-decoration: none; }
+      .editor-startup a:focus-visible { outline: 2px solid #cbb7ff; outline-offset: 4px; }
+      @media (forced-colors: active) { .editor-startup { background: Canvas; color: CanvasText; } .editor-startup a { background: ButtonFace; color: ButtonText; border-color: ButtonText; } .editor-startup a:focus-visible { outline-color: Highlight; } }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/renderer/main.tsx"></script>
+    <div id="root"><main id="editor-startup" class="editor-startup" aria-labelledby="editor-startup-title">
+      <h1 id="editor-startup-title">Loading editor</h1>
+      <p id="editor-startup-detail" role="status" aria-live="polite">If loading does not finish, reload the editor to try again.</p>
+      <a href="">Reload editor</a>
+    </main></div>
+    <script type="module" src="/src/renderer/entry.ts"></script>
   </body>
 </html>

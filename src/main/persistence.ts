@@ -1,4 +1,4 @@
-import archiver from 'archiver';
+import { ZipArchive } from 'archiver';
 import yauzl from 'yauzl';
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -228,7 +228,7 @@ export async function packProjectFolder(projectPath: string, destinationPath: st
   const temporary = `${destination}.${process.pid}.${Date.now()}.tmp`;
   await new Promise<void>((resolvePromise, reject) => {
     const output = createWriteStream(temporary, { flags: 'wx', mode: 0o600 });
-    const archive = archiver('zip', { zlib: { level: 6 }, forceZip64: true });
+    const archive = new ZipArchive({ zlib: { level: 6 }, forceZip64: true });
     output.once('close', resolvePromise); output.once('error', reject); archive.once('error', reject);
     archive.pipe(output); archive.directory(source, false); void archive.finalize();
   });

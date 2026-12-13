@@ -1,3 +1,4 @@
+import { INTERNAL_RC_SCOPE, PRERELEASE_SCOPE, PRERELEASE_VERSION, assertScopeSelection, contractFields, createScopeSelection, releaseSchemaVersion } from './release-scope.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, constants, link, lstat, mkdir, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
@@ -19,7 +20,7 @@ const PASSTHROUGH_ENVIRONMENT_KEYS = [
 const FORBIDDEN_AMBIENT_KEYS = [
   'NODE_OPTIONS', 'NODE_PATH', 'AIMUSE_MACOS_SIGN_IDENTITY', 'AIMUSE_APPLE_ID',
   'AIMUSE_APPLE_APP_PASSWORD', 'AIMUSE_APPLE_TEAM_ID', 'AIMUSE_REQUIRE_MACOS_SIGNED',
-  'AIMUSE_REQUIRE_MACOS_NOTARIZED',
+  'AIMUSE_REQUIRE_MACOS_NOTARIZED', 'AIMUSE_NOTARY_PROFILE', 'AIMUSE_NOTARY_KEYCHAIN',
 ];
 
 function sha256Bytes(bytes) { return createHash('sha256').update(bytes).digest('hex').toUpperCase(); }
@@ -64,10 +65,29 @@ async function assertMissing(path, label) {
   try { await lstat(path); throw new Error(`${label} already exists.`); }
   catch (error) { if (error && typeof error === 'object' && error.code === 'ENOENT') return; throw error; }
 }
+// process.env is case insensitive on Windows, but a spread copy isn't.
+export function windowsEnvironment(source) {
+  const result = { ...source };
+  const names = new Map(Object.keys(source).map(key => [key.toUpperCase(), key]));
+  for (const key of [...PASSTHROUGH_ENVIRONMENT_KEYS, ...FORBIDDEN_AMBIENT_KEYS, 'PATH', 'ComSpec', 'CC', 'CXX']) {
+    const original = names.get(key.toUpperCase());
+    if (original && original !== key) {
+      result[key] = source[original];
+      delete result[original];
+    }
+  }
+  return result;
+}
+
+export function executableSuffixes(name, pathExt) {
+  const extensions = (pathExt || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean);
+  return extensions.some(extension => name.toLowerCase().endsWith(extension.toLowerCase())) ? [''] : extensions;
+}
+
 function executableCandidates(name, environment) {
   if (isAbsolute(name)) return [name];
   const extensions = process.platform === 'win32'
-    ? (environment.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';')
+    ? executableSuffixes(name, environment.PATHEXT)
     : [''];
   return (environment.PATH || '').split(delimiter).filter(Boolean).flatMap((directory) => extensions.map((extension) => join(directory, `${name}${extension}`)));
 }
@@ -136,7 +156,6 @@ function releaseEnvironment(environment, tools, paths, npmConfiguration) {
     ...(tools.make ? { AIMUSE_MAKE: tools.make.requestedPath } : {}),
     CC: tools.cCompiler.requestedPath,
     CXX: tools.cppCompiler.requestedPath,
-    AIMUSE_RENDERER_BROWSER_EXECUTABLE: tools.rendererBrowser.requestedPath,
     AIMUSE_NATIVE_BUILD_DIR: paths.nativeBuildDirectory,
     AIMUSE_NATIVE_DIST_DIR: paths.nativeDistributionDirectory,
     AIMUSE_MINIAUDIO_SOURCE_DIR: paths.miniaudioSourceDirectory,
@@ -196,7 +215,21 @@ async function materializeMiniaudio({ sourceDirectory, destination, revision, gi
   };
 }
 
-async function externalToolchain(environment) {
+function windowsPowerShell(environment) {
+  return join(environment.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+// MSVC has no console --version probe on Windows.
+function toolVersion(path, label, environment) {
+  if (process.platform !== 'win32') return run(path, ['--version'], { label }).split(/\r?\n/u)[0];
+  const version = run(windowsPowerShell(environment), ['-NoProfile', '-NoLogo', '-NonInteractive', '-Command',
+    '[System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:AIMUSE_VERSION_TARGET).ProductVersion'],
+  { label, env: { ...environment, AIMUSE_VERSION_TARGET: path } });
+  if (!version) throw new Error('Missing file version for ' + path);
+  return version;
+}
+
+async function externalToolchain(environment, { level, scope } = {}) {
   const nodePath = await realpath(process.execPath);
   const npmCli = npmCliFrom(environment);
   const xcrunPath = process.platform === 'darwin' ? await findExecutable('xcrun', environment) : undefined;
@@ -215,11 +248,6 @@ async function externalToolchain(environment) {
   const cxxPath = environment.CXX
     ? resolve(environment.CXX)
     : process.platform === 'darwin' ? run(xcrunPath, ['--find', 'clang++'], { label: 'xcrun clang++ discovery' }) : await findExecutable(process.platform === 'win32' ? 'cl.exe' : 'c++', environment);
-  const browserPath = environment.AIMUSE_RENDERER_BROWSER_EXECUTABLE || (process.platform === 'darwin'
-    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-    : process.platform === 'win32'
-      ? join(environment.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe')
-      : await findExecutable('google-chrome', environment));
   const values = {
     node: await describeFile('node', nodePath, process.version),
     npm: await describeFile('npm', npmCli, run(nodePath, [npmCli, '--version'], { label: 'npm version' })),
@@ -227,10 +255,9 @@ async function externalToolchain(environment) {
     cmake: await describeFile('cmake', cmakePath, run(cmakePath, ['--version'], { label: 'CMake version' }).split(/\r?\n/u)[0]),
     ctest: await describeFile('ctest', ctestPath, run(ctestPath, ['--version'], { label: 'CTest version' }).split(/\r?\n/u)[0]),
     ...(ninjaPath ? { ninja: await describeFile('ninja', ninjaPath, run(ninjaPath, ['--version'], { label: 'Ninja version' })) } : {}),
-    cCompiler: await describeFile('cCompiler', ccPath, run(ccPath, ['--version'], { label: 'C compiler version' }).split(/\r?\n/u)[0]),
-    cppCompiler: await describeFile('cppCompiler', cxxPath, run(cxxPath, ['--version'], { label: 'C++ compiler version' }).split(/\r?\n/u)[0]),
+    cCompiler: await describeFile('cCompiler', ccPath, toolVersion(ccPath, 'C compiler version', environment)),
+    cppCompiler: await describeFile('cppCompiler', cxxPath, toolVersion(cxxPath, 'C++ compiler version', environment)),
     scriptShell: await describeFile('scriptShell', scriptShellPath),
-    rendererBrowser: await describeFile('rendererBrowser', browserPath, run(browserPath, ['--version'], { label: 'renderer browser version' })),
   };
   for (const name of process.platform === 'darwin' ? ['codesign', 'lipo', 'plutil', 'xcrun', 'make'] : []) {
     const path = ['lipo', 'make'].includes(name)
@@ -241,6 +268,25 @@ async function externalToolchain(environment) {
   for (const [role, name] of process.platform === 'darwin' ? [['linker', 'ld'], ['archiver', 'ar'], ['ranlib', 'ranlib']] : []) {
     const path = run(xcrunPath, ['--find', name], { label: `xcrun ${name} discovery` });
     values[role] = await describeFile(role, path);
+  }
+  if (scope === PRERELEASE_SCOPE && process.platform === 'win32') {
+    for (const [role, variable] of [['msbuild', 'AIMUSE_MSBUILD'], ['resourceCompiler', 'AIMUSE_WINDOWS_RC']]) {
+      const path = environment[variable];
+      if (!path || !isAbsolute(path)) throw new Error('RC3 requires an absolute ' + variable + ' path.');
+      values[role] = await describeFile(role, path, toolVersion(path, role, environment));
+    }
+  }
+  if (scope === PRERELEASE_SCOPE && process.platform === 'darwin') {
+    values.spctl = await describeFile('spctl', '/usr/sbin/spctl');
+    for (const name of ['notarytool', 'stapler']) {
+      const path = run(xcrunPath, ['--find', name], { label: 'xcrun ' + name + ' discovery' });
+      values[name] = await describeFile(name, path);
+    }
+  }
+  if (level === 3) {
+    const role = process.platform === 'darwin' ? 'zip' : 'powershell';
+    const selected = process.platform === 'darwin' ? await findExecutable('zip', environment) : windowsPowerShell(environment);
+    values[role] = await describeFile(role, selected);
   }
   return values;
 }
@@ -298,17 +344,20 @@ function parseContract(bytes, level) {
 export async function declareReleaseInputs({
   workspace = process.cwd(), environment = process.env, level, formalRunRoot,
   forgeOutDirectory, playwrightOutputDirectory, subjectManifestPath, manifestPath,
-  implementationTaskId, miniaudioSourceDirectory, executionTempDirectory,
+  miniaudioSourceDirectory, executionTempDirectory, scope, distribution,
   publish = publishExclusive, captureSource = captureSourceInputs,
   captureToolchain = externalToolchain, captureDependencyInventory = dependencyInventory,
   captureNativeDependency = materializeMiniaudio, captureToolContent = captureContentInventories,
   inspectRunRoot = inspectProtectedRunRoot, inspectExecutionTemp = inspectProtectedDirectory,
   resolvePlaywrightPaths = resolvePackagedE2eOutputSelection,
 } = {}) {
-  if (level !== 1 && level !== 2) throw new Error('Declared release inputs support Level 1 or Level 2.');
-  if (FORBIDDEN_AMBIENT_KEYS.some((key) => environment[key])) throw new Error('Signing, notarization, NODE_OPTIONS, and NODE_PATH must be absent from this declared ad-hoc Level 1/2 input profile.');
+  releaseSchemaVersion(level);
+  if (process.platform === 'win32') environment = windowsEnvironment(environment);
+  if (level === 3 && ![INTERNAL_RC_SCOPE, PRERELEASE_SCOPE].includes(scope)) throw new Error('Level 3 requires explicit --scope=internal-agent-rc2 or public-prerelease-rc3.');
+  if (level !== 3 && scope !== undefined) throw new Error('Only Level 3 supports a release scope.');
+  if (scope !== PRERELEASE_SCOPE && distribution !== undefined) throw new Error('Distribution settings require the RC3 scope.');
+  if (FORBIDDEN_AMBIENT_KEYS.some((key) => environment[key])) throw new Error('Signing, notarization, NODE_OPTIONS, and NODE_PATH must be absent from ambient release inputs. Use explicit RC3 options for signing.');
   for (const key of ['AIMUSE_ENABLE_COREAUDIO', 'AIMUSE_ENABLE_WASAPI']) if (environment[key] !== undefined && !['0', '1'].includes(environment[key])) throw new Error(`${key} must be 0 or 1 when declared.`);
-  if (typeof implementationTaskId !== 'string' || !implementationTaskId.trim()) throw new Error('An implementation task ID is required for independent tester attribution.');
   const root = resolve(workspace);
   const runRoot = resolve(formalRunRoot ?? '');
   const forgeOut = resolve(forgeOutDirectory ?? '');
@@ -360,7 +409,10 @@ export async function declareReleaseInputs({
   const contractPath = resolve(root, FORMAL_RELEASE_CONTRACT_PATH);
   const contractBytes = await readFile(contractPath);
   const contract = parseContract(contractBytes, level);
-  const tools = await captureToolchain(environment);
+  if (scope === PRERELEASE_SCOPE && JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version !== PRERELEASE_VERSION) throw new Error('RC3 package version mismatch.');
+  const tools = await captureToolchain(environment, { level, scope });
+  const scopeSelection = level === 3 ? createScopeSelection({ scope, distribution, platform: process.platform, architecture: environment.AIMUSE_VERIFY_PACKAGE_ARCH || process.arch }, contract) : undefined;
+  if (level === 3 && scopeSelection.architecture !== process.arch) throw new Error('Scoped RC host architecture is invalid.');
   const paths = {
     workspace: root,
     formalRunRoot: runRoot,
@@ -368,7 +420,6 @@ export async function declareReleaseInputs({
     packageSubjectManifest: subjectPath,
     packagedPlaywrightOutput: playwright.outputDir,
     packagedPlaywrightHtmlReport: playwright.htmlReportDir,
-    rendererPlaywrightOutput: join(runRoot, 'renderer-playwright'),
     workspaceViteOutputDirectory,
     executionHome,
     executionTemp,
@@ -377,6 +428,7 @@ export async function declareReleaseInputs({
     nativeDistributionDirectory,
     miniaudioSourceDirectory: miniaudioSourceDirectoryInRoot,
     architecture: environment.AIMUSE_VERIFY_PACKAGE_ARCH || process.arch,
+    ...(level === 3 ? { packageContentManifest: join(runRoot, 'package-content.json'), releaseArtifactsManifest: join(runRoot, 'release-artifacts', 'manifest.json') } : {}),
   };
   await Promise.all([
     mkdir(executionHome, { mode: 0o700 }),
@@ -388,6 +440,15 @@ export async function declareReleaseInputs({
   ]);
   const npmConfiguration = { user: npmUserConfig, global: npmGlobalConfig };
   const executionEnvironment = releaseEnvironment(environment, tools, paths, npmConfiguration);
+  // MSBuild's FileTracker resolves both known folders during compiler discovery.
+  // They must exist even on a fresh profile before any npm or test command runs.
+  if (process.platform === 'win32') {
+    await mkdir(join(executionHome, 'AppData'), { mode: 0o700 });
+    await Promise.all([
+      mkdir(executionEnvironment.LOCALAPPDATA, { mode: 0o700 }),
+      mkdir(executionEnvironment.APPDATA, { mode: 0o700 }),
+    ]);
+  }
   const sourceInputs = await captureSource(root, { gitPath: tools.git.canonicalPath, gitEnvironment: executionEnvironment });
   const miniaudio = await captureNativeDependency({
     sourceDirectory: miniaudioSourceDirectory,
@@ -407,13 +468,11 @@ export async function declareReleaseInputs({
   const dependencyInventory = await publish(join(runRoot, 'dependency-inventory.json'), dependencyInventoryBytes);
   const contentInventories = await captureToolContent({ workspace: root, runRoot, tools, contract, environment: executionEnvironment, publish });
   const manifest = {
-    schemaVersion: DECLARED_RELEASE_INPUTS_SCHEMA_VERSION,
+    schemaVersion: releaseSchemaVersion(level),
     kind: 'aimuse-declared-release-inputs',
     createdAt: new Date().toISOString(),
     acceptanceVerdict: null,
     level,
-    implementationTaskId: implementationTaskId.trim(),
-    expectedIndependentTester: { model: 'gpt-6-astra', reasoningEffort: 'high', distinctTaskRequired: true },
     protectedRunRoot: {
       identity: protectedRunRoot.identity,
       owner: protectedRunRoot.owner,
@@ -446,8 +505,10 @@ export async function declareReleaseInputs({
       nativeDependencies: { miniaudio },
     },
     executionEnvironment,
+    ...(scopeSelection ? { scopeSelection } : {}),
   };
-  assertContractFields(manifest, contract.schemaFields.declaredInputs, 'Declared release input');
+  assertScopeSelection(manifest, contract);
+  assertContractFields(manifest, contractFields(contract, 'declaredInputs', level), 'Declared release input');
   const bytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
   const artifact = await publish(selectedManifest, bytes);
   return { manifest, manifestPath: artifact.path, manifestSha256: artifact.sha256 };
@@ -480,12 +541,16 @@ async function main() {
     playwrightOutputDirectory: required(values, 'playwright-output-dir'),
     subjectManifestPath: values.get('package-subject-manifest'),
     manifestPath: values.get('manifest'),
-    implementationTaskId: required(values, 'implementation-task-id'),
+    scope: values.get('scope'),
+    distribution: values.has('windows-policy') ? { mode: values.get('windows-policy') }
+      : ['mac-identity', 'notary-profile', 'notary-keychain'].some(name => values.has(name))
+        ? { identity: values.get('mac-identity'), profile: values.get('notary-profile'), keychain: values.get('notary-keychain') }
+        : undefined,
     miniaudioSourceDirectory: required(values, 'miniaudio-source'),
     executionTempDirectory: required(values, 'execution-temp-dir'),
   });
   process.stdout.write(`${JSON.stringify({
-    schemaVersion: 2,
+    schemaVersion: result.manifest.schemaVersion,
     kind: 'aimuse-declared-release-input-reference',
     acceptanceVerdict: null,
     manifestPath: result.manifestPath,

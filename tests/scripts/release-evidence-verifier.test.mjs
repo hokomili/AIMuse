@@ -1,13 +1,16 @@
+import { protectFixtureDirectory } from './protected-fixture.mjs';
 import { createHash } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { verifyReleaseEvidence } from '../../scripts/release-evidence-verifier.mjs';
+import { releaseSchemaVersion, releaseStages } from '../../scripts/release-scope.mjs';
+import { internalRcFixture } from './internal-rc-fixture.mjs';
 
 const roots = [];
 function sha256(bytes) { return createHash('sha256').update(bytes).digest('hex').toUpperCase(); }
-afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
+afterEach(async () => Promise.all(roots.splice(0).map((root) => process.env.AIMUSE_HARNESS_FIXTURE_ROOT ? undefined : rm(root, { recursive: true, force: true }))));
 
 async function identity(role, path) {
   const canonicalPath = await realpath(path);
@@ -20,13 +23,19 @@ async function writePrivate(path, bytes) {
   await chmod(path, 0o600);
 }
 
-async function fixture() {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'aimuse-release-verifier-')));
-  const executionTemp = await realpath(await mkdtemp(join(tmpdir(), 'aimuse-release-verifier-temp-')));
+beforeEach(async (context) => {
+  const workspace = await realpath(await mkdtemp(join(process.env.AIMUSE_HARNESS_FIXTURE_ROOT || tmpdir(), 'aimuse-release-verifier-')));
+  const executionTemp = await realpath(await mkdtemp(join(process.env.AIMUSE_HARNESS_FIXTURE_ROOT || tmpdir(), 'aimuse-release-verifier-temp-')));
   roots.push(workspace, executionTemp);
   const runRoot = join(workspace, 'test-results', 'luna-high', 'fresh-run');
   await mkdir(runRoot, { recursive: true, mode: 0o700 });
   await chmod(runRoot, 0o700);
+  protectFixtureDirectory(runRoot, executionTemp);
+  context.directories = { workspace, runRoot, executionTemp };
+});
+
+async function fixture({ directories }, level = 2, retiredInputFields = {}) {
+  const { workspace, runRoot, executionTemp } = directories;
   const contractBytes = await readFile(resolve('scripts/formal-release-contract.json'));
   const contract = JSON.parse(contractBytes.toString('utf8'));
   const contractPath = join(workspace, 'scripts', 'formal-release-contract.json');
@@ -49,6 +58,7 @@ async function fixture() {
   const externalRoles = [
     ...contract.declaredTooling.requiredExternalToolRoles,
     ...(process.platform === 'darwin' ? contract.declaredTooling.darwinExternalToolRoles : []),
+    ...(level === 3 ? contract.declaredTooling.internalRcExternalToolRoles[process.platform] : []),
   ];
   const externalTools = {};
   for (const role of externalRoles) externalTools[role] = await identity(role, role === 'node' ? process.execPath : dummyPath);
@@ -155,12 +165,11 @@ async function fixture() {
     ...(externalTools.make ? { AIMUSE_MAKE: externalTools.make.requestedPath } : {}),
     CC: externalTools.cCompiler.requestedPath,
     CXX: externalTools.cppCompiler.requestedPath,
-    AIMUSE_RENDERER_BROWSER_EXECUTABLE: externalTools.rendererBrowser.requestedPath,
     AIMUSE_NATIVE_BUILD_DIR: join(runRoot, 'native-build'),
     AIMUSE_NATIVE_DIST_DIR: join(runRoot, 'native'),
     AIMUSE_MINIAUDIO_SOURCE_DIR: miniaudioSourceDirectory,
-    AIMUSE_TARGET_ARCH: 'arm64',
-    AIMUSE_VERIFY_PACKAGE_ARCH: 'arm64',
+    AIMUSE_TARGET_ARCH: process.arch,
+    AIMUSE_VERIFY_PACKAGE_ARCH: process.arch,
     AIMUSE_ENABLE_COREAUDIO: '1',
     AIMUSE_ENABLE_WASAPI: '1',
     ...(process.platform === 'win32' ? {
@@ -172,13 +181,12 @@ async function fixture() {
   };
   const inputPath = join(runRoot, 'declared-release-inputs.json');
   const inputs = {
-    schemaVersion: 2,
+    schemaVersion: releaseSchemaVersion(level),
     kind: 'aimuse-declared-release-inputs',
     createdAt: new Date(0).toISOString(),
     acceptanceVerdict: null,
-    level: 2,
-    implementationTaskId: 'implementation-task',
-    expectedIndependentTester: { model: 'gpt-6-astra', reasoningEffort: 'high', distinctTaskRequired: true },
+    level,
+    ...retiredInputFields,
     protectedRunRoot: { identity: protectedIdentity, owner: 'launching-user', allowedPrincipals: ['launching-user'] },
     protectedExecutionTemp: { identity: protectedExecutionTempIdentity, owner: 'launching-user', allowedPrincipals: ['launching-user'] },
     sourceInputs,
@@ -189,7 +197,6 @@ async function fixture() {
       packageSubjectManifest: join(runRoot, 'package-subject.json'),
       packagedPlaywrightOutput: join(workspace, 'test-results', 'playwright', 'fresh-run'),
       packagedPlaywrightHtmlReport: join(workspace, 'test-results', 'playwright', 'fresh-run-html-report'),
-      rendererPlaywrightOutput: join(runRoot, 'renderer-playwright'),
       workspaceViteOutputDirectory: join(workspace, '.vite'),
       executionHome,
       executionTemp,
@@ -197,7 +204,7 @@ async function fixture() {
       nativeBuildDirectory: join(runRoot, 'native-build'),
       nativeDistributionDirectory: join(runRoot, 'native'),
       miniaudioSourceDirectory,
-      architecture: 'arm64',
+      architecture: process.arch,
     },
     contract: { path: 'scripts/formal-release-contract.json', bytes: contractBytes.length, sha256: sha256(contractBytes) },
     controls,
@@ -224,23 +231,24 @@ async function fixture() {
     },
     executionEnvironment,
   };
+  const rc = level === 3 ? await internalRcFixture({ workspace, runRoot, contract, inputs }) : undefined;
   const inputBytes = Buffer.from(`${JSON.stringify(inputs, null, 2)}\n`);
   await writePrivate(inputPath, inputBytes);
   const inputSha256 = sha256(inputBytes);
   const packagePath = join(runRoot, 'package-subject.json');
-  await writePrivate(packagePath, '{}\n');
-  const packageSha256 = 'E'.repeat(64);
+  if (!rc) await writePrivate(packagePath, '{}\n');
+  const packageSha256 = rc?.subject.sha256 ?? 'E'.repeat(64);
   const subjectIdentity = 'F'.repeat(64);
   const expectedEnvironment = (withSubject) => Object.fromEntries(Object.entries({
     ...executionEnvironment,
     AIMUSE_FORMAL_RUN_ROOT: runRoot,
     AIMUSE_FORGE_OUT_DIR: inputs.paths.forgeOutDirectory,
     AIMUSE_PLAYWRIGHT_E2E_OUTPUT_DIR: inputs.paths.packagedPlaywrightOutput,
-    AIMUSE_RENDERER_PLAYWRIGHT_OUTPUT_DIR: inputs.paths.rendererPlaywrightOutput,
     AIMUSE_NPM_CLI: externalTools.npm.canonicalPath,
+    ...(level === 3 ? { AIMUSE_RELEASE_INPUTS_MANIFEST: inputPath, AIMUSE_RELEASE_INPUTS_SHA256: inputSha256 } : {}),
     ...(withSubject ? { AIMUSE_PACKAGE_SUBJECT_MANIFEST: packagePath, AIMUSE_PACKAGE_SUBJECT_MANIFEST_SHA256: packageSha256 } : {}),
   }).sort(([left], [right]) => left.localeCompare(right)));
-  const stages = [...contract.stages.base, ...contract.stages.level2];
+  const stages = releaseStages(contract, level);
   const receiptDeclarations = [];
   const receiptObjects = [];
   for (let index = 0; index < stages.length; index += 1) {
@@ -282,17 +290,18 @@ async function fixture() {
   const leaseBytes = Buffer.from(`${JSON.stringify({ schemaVersion: 2, kind: 'aimuse-formal-run-lease', createdAt: new Date(0).toISOString(), acceptanceVerdict: null, declaredInputsSha256: inputSha256, protectedRunRootIdentity: protectedIdentity })}\n`);
   await writePrivate(leasePath, leaseBytes);
   const observations = {
-    schemaVersion: 2,
+    schemaVersion: releaseSchemaVersion(level),
     kind: 'aimuse-formal-release-automation-observations',
     createdAt: new Date(0).toISOString(),
     acceptanceVerdict: null,
     releasePhase: 'AUTOMATION_COMPLETE_AWAITING_INDEPENDENT_VERIFICATION',
-    level: 2,
+    level,
     protectedRunRoot: { path: 'test-results/luna-high/fresh-run', identity: protectedIdentity, owner: 'launching-user', allowedPrincipals: ['launching-user'] },
     runLease: { path: 'run-lease.json', bytes: leaseBytes.length, sha256: sha256(leaseBytes) },
     declaredInputs: { path: 'declared-release-inputs.json', bytes: inputBytes.length, sha256: inputSha256 },
     packageSubject: { path: 'package-subject.json', sha256: packageSha256, identitySha256: subjectIdentity },
     executionReceipts: receiptDeclarations,
+    ...(rc ? { packageContent: rc.contentReference, releaseArtifacts: rc.releaseReference } : {}),
   };
   const observationPath = join(runRoot, 'automation-observations.json');
   const writeObservations = async () => {
@@ -306,16 +315,16 @@ async function fixture() {
       providerFreeProductBoundary: true, rendererAuthorityIsolation: true,
       ...(process.platform === 'darwin' ? { macosBundleContract: true, repoOwnedIcon: true, deepStrictSignature: true } : {}),
     },
-    manifest: {
+    manifest: rc?.subject.manifest ?? {
       inputs: sourceInputs,
       subject: {
-        identitySha256: subjectIdentity, packageDirectory: 'test-results/luna-high/fresh-run/package-output/AIMuse-darwin-arm64', architecture: 'arm64', signature: { kind: 'ad-hoc' },
+        identitySha256: subjectIdentity, packageDirectory: 'test-results/luna-high/fresh-run/package-output/AIMuse-darwin-arm64', architecture: process.arch, signature: { kind: 'ad-hoc' },
         files: { applicationExecutable: { sha256: '1'.repeat(64) }, applicationAsar: { sha256: '2'.repeat(64) } },
       },
     },
   });
   return {
-    workspace, runRoot, executionTemp, inputPath, inputSha256, observationPath, observations, receiptObjects, contentInventoryObjects,
+    workspace, runRoot, executionTemp, inputPath, inputSha256, observationPath, observations, receiptObjects, contentInventoryObjects, inputs, rc,
     writeObservations, verifyPackageSubject,
     verifierSha256: sha256(await readFile(actualVerifierPath)),
     witnessSha256: controls['scripts/release-command-witness.mjs'].sha256,
@@ -338,8 +347,67 @@ function verificationArguments(value, observationSha256) {
 }
 
 describe('independent release evidence verifier', () => {
-  it('derives only an automated-gates disposition from exact witnessed commands and declared tooling', async () => {
-    const value = await fixture();
+  const syntheticDependencies = value => ({ verifyPackageSubject: value.verifyPackageSubject, reproduceDependencyInventory: () => ({}), resolveContentTrees: value.resolveContentTrees, reproduceContentInventory: value.reproduceContentInventory });
+
+  it.for([1, 3])('derives pending certification for synthetic Level %i with exact receipts and scope bindings', async (level, context) => {
+    const value = await fixture(context, level);
+    const digest = await value.writeObservations();
+    const report = await verifyReleaseEvidence(verificationArguments(value, digest), syntheticDependencies(value));
+    expect(report.schemaVersion).toBe(level === 3 ? 3 : 2);
+    expect(report.verdict).toBe('AUTOMATED_GATES_PASS');
+    if (level === 3) {
+      expect(report.scopeSelection).not.toHaveProperty('independentTesterTaskId');
+      expect(report.releaseArtifacts.reference).toEqual(value.rc.releaseReference);
+      expect(report.packageContent.reference).toEqual(value.rc.contentReference);
+      expect(report.execution.receipts.map(receipt => receipt.stageId)).toContain('release-artifacts-from-frozen-package');
+      expect(report.limitations.join(' ')).toContain('other mandatory RC platform remains unearned');
+    } else expect(report).not.toHaveProperty('scopeSelection');
+  });
+
+  it.for([
+    ['an implementation task ID', { implementationTaskId: 'implementation-task' }],
+    ['an expected independent tester', { expectedIndependentTester: { model: 'gpt-6.1-sol', reasoningEffort: 'high', distinctTaskRequired: true } }],
+  ])('rejects a declaration that still carries the retired tester requirement: %s', async ([, retired], context) => {
+    const value = await fixture(context, 3, retired);
+    const digest = await value.writeObservations();
+    await expect(verifyReleaseEvidence(verificationArguments(value, digest), syntheticDependencies(value))).rejects.toThrow(/Declared release inputs schema fields do not exactly match/u);
+  });
+
+  it.for(['missing', 'failed', 'signal', 'raw-log'])('rejects scoped stage tampering (%s)', async (change, context) => {
+    const value = await fixture(context, 3);
+    const declaration = value.observations.executionReceipts.at(-1);
+    if (change === 'missing') value.observations.executionReceipts.pop();
+    else if (change === 'raw-log') await writePrivate(join(value.runRoot, value.receiptObjects.at(-1).stdout.path), 'forged log\n');
+    else {
+      const receipt = value.receiptObjects.at(-1);
+      if (change === 'failed') receipt.termination.exitCode = 2;
+      else receipt.termination.signal = 'SIGTERM';
+      const bytes = Buffer.from(JSON.stringify(receipt));
+      await writePrivate(join(value.runRoot, declaration.path), bytes);
+      declaration.bytes = bytes.length; declaration.sha256 = sha256(bytes);
+    }
+    const digest = await value.writeObservations();
+    await expect(verifyReleaseEvidence(verificationArguments(value, digest), syntheticDependencies(value))).rejects.toThrow(/exact contract stage|did not terminate successfully|size drifted|bytes drifted/u);
+  });
+
+  it('refuses scoped automation when the source identity drifts', async context => {
+    const value = await fixture(context, 3);
+    const digest = await value.writeObservations();
+    const wrongPackage = await value.verifyPackageSubject();
+    wrongPackage.manifest = structuredClone(wrongPackage.manifest);
+    wrongPackage.manifest.inputs.gitHead = '0'.repeat(40);
+    await expect(verifyReleaseEvidence(verificationArguments(value, digest), { ...syntheticDependencies(value), verifyPackageSubject: async () => wrongPackage })).rejects.toThrow(/clean source identity/u);
+  });
+
+  it('refuses scoped automation when the frozen resources drift', async context => {
+    const value = await fixture(context, 3);
+    const digest = await value.writeObservations();
+    await writePrivate(join(value.rc.app, 'Contents', 'Resources', 'extra-resource.txt'), 'drift\n');
+    await expect(verifyReleaseEvidence(verificationArguments(value, digest), syntheticDependencies(value))).rejects.toThrow(/Complete frozen package content changed/u);
+  });
+
+  it('derives only an automated-gates disposition from exact witnessed commands and declared tooling', async context => {
+    const value = await fixture(context);
     const observationSha256 = await value.writeObservations();
     const result = await verifyReleaseEvidence(verificationArguments(value, observationSha256), {
       verifyPackageSubject: value.verifyPackageSubject,
@@ -355,8 +423,8 @@ describe('independent release evidence verifier', () => {
     expect(result.execution.receipts).toEqual(expect.arrayContaining([expect.objectContaining({ stageId: 'verify-source' })]));
   });
 
-  it('rejects producer judgement and a forged successful termination', async () => {
-    const value = await fixture();
+  it('rejects producer judgement and a forged successful termination', async context => {
+    const value = await fixture(context);
     value.observations.acceptanceVerdict = 'PASS';
     let digest = await value.writeObservations();
     await expect(verifyReleaseEvidence(verificationArguments(value, digest), {
@@ -383,11 +451,12 @@ describe('independent release evidence verifier', () => {
     })).rejects.toThrow(/did not terminate successfully/u);
   });
 
-  it('rejects replacement of the declared external execution temporary directory', async () => {
-    const value = await fixture();
+  it('rejects replacement of the declared external execution temporary directory', async context => {
+    const value = await fixture(context);
     const observationSha256 = await value.writeObservations();
     await rm(value.executionTemp, { recursive: true });
     await mkdir(value.executionTemp, { mode: 0o700 });
+    protectFixtureDirectory(value.executionTemp);
     await expect(verifyReleaseEvidence(verificationArguments(value, observationSha256), {
       verifyPackageSubject: value.verifyPackageSubject,
       reproduceDependencyInventory: () => ({}),
@@ -396,8 +465,8 @@ describe('independent release evidence verifier', () => {
     })).rejects.toThrow(/temporary-directory identity drifted/u);
   });
 
-  it('rejects content-tree byte drift and an unhealthy reproduced dependency graph', async () => {
-    const value = await fixture();
+  it('rejects content-tree byte drift', async context => {
+    const value = await fixture(context);
     const observationSha256 = await value.writeObservations();
     const changedRole = Object.keys(value.contentInventoryObjects)[0];
     await expect(verifyReleaseEvidence(verificationArguments(value, observationSha256), {
@@ -408,7 +477,11 @@ describe('independent release evidence verifier', () => {
         ? { ...value.contentInventoryObjects[role], entriesSha256: '0'.repeat(64) }
         : value.contentInventoryObjects[role],
     })).rejects.toThrow(/content tree drifted/u);
+  });
 
+  it('rejects an unhealthy reproduced dependency graph', async context => {
+    const value = await fixture(context);
+    const observationSha256 = await value.writeObservations();
     await expect(verifyReleaseEvidence(verificationArguments(value, observationSha256), {
       verifyPackageSubject: value.verifyPackageSubject,
       reproduceDependencyInventory: () => ({ problems: ['extraneous: surprise@1.0.0'] }),

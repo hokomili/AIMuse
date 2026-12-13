@@ -6,8 +6,6 @@
 - Level: `1 | 2 | 3`
 - Run ID:
 - Started/finished UTC:
-- Tester model:
-- Tester reasoning effort:
 - Report path:
 - Certification started/finished UTC (must match schema-2 JSON):
 
@@ -15,7 +13,7 @@
 
 - Source/input change under test:
 - Source revision, branch, index and dirty/untracked input identity:
-- Frozen package-input identity versus final checkout identity; authorized concurrent drift, if any:
+- Frozen package-input identity versus final checkout identity; later source drift, if any:
 - Pre-existing package identity, if observed, explicitly labeled non-subject:
 - Node/npm versions:
 - Platform/display/audio/MIDI details:
@@ -49,7 +47,7 @@
 | Manifest/component reverify passed after verifier and packaged E2E | | |
 | Formal root, preflight and automation log survived Playwright cleanup | | |
 | Playwright output and HTML report are disjoint from formal evidence | | |
-| Manifest/component reverify passed at coordinator handoff | | |
+| Manifest/component reverify passed immediately before launch | | |
 | Native process launched outside filesystem sandbox | | |
 | QA session status is `okay: true` | | |
 | `processAlive`, `processInspection`, supported/denied/status/identity fields recorded | | |
@@ -60,7 +58,7 @@
 | Connection/session and health PID/instance/profile/URL identity matches exactly | | |
 | `mcpAuthentication` is verified / HTTP 400 / `initialization_required` | | |
 | Alternate path has `inspectionFallbackVerified: true` | | |
-| No coordinator/unsandboxed tester-status substitution occurred | | |
+| `qa-session status` recorded as reported, with no substitute status call from a less restricted environment | | |
 | Session executable/hash equals package-subject executable/hash | | |
 | Computer Use app path equals package-subject executable | | |
 | Agents/Activity MCP URL equals session manifest/client URL | | |
@@ -72,7 +70,7 @@
 | Formal environment plus `node scripts/npm-node24.mjs run test:levelN:auto` with preserved `pipefail`/`tee` exit | Pass/Fail/Blocked | | |
 | Caller-declared schema-2 source/tool/dependency/environment inputs | Pass/Fail/Blocked | | |
 | Exact caller-pinned execution-witness receipts and raw logs | Pass/Fail/Blocked | | |
-| Post-automation `package-subject-verifier.mjs` at handoff | Pass/Fail/Blocked | | |
+| Post-automation `package-subject-verifier.mjs` before launch | Pass/Fail/Blocked | | |
 | Caller-pinned `release-evidence-verifier.mjs` derived exactly `AUTOMATED_GATES_PASS` with full level pending | Pass/Fail/Blocked | | |
 
 ## MCP cases
@@ -143,10 +141,10 @@ List every skipped, unavailable, confirmation-blocked or environment-dependent r
 - Isolated engine stopped and PID absent:
 - Remaining QA and pre-existing processes listed separately:
 - Package-subject manifest and every component reverified after stop:
-- Frozen source-input identity versus final checkout; concurrent remediation attribution and evidence:
+- Frozen source-input identity versus final checkout; any source change after the subject was frozen, with evidence:
 - Original formal-root identity, preflight, automation log and report retained:
 - Playwright output remained isolated; evidence and cleanup warnings:
 
 ## Final gate decision
 
-State why the tester disposition is PASS, FAIL or BLOCKED and name the exact next action. For PASS, also record the schema-2 independent-certification manifest path/size/SHA-256, exact ordered case count, each case's exclusive review-evidence binding, the total evidence-binding count and the distinct tester/implementation task IDs. A Level 2 PASS has no Blocker, P0, or P1. The full Level is not finally PASS until the caller-pinned `release-level-certifier.mjs` output is retained; record its path/size/SHA-256 when available.
+State why the run's disposition is PASS, FAIL or BLOCKED and name the exact next action. For PASS, also record the certification manifest path/size/SHA-256, exact ordered case count, each case's exclusive review-evidence binding and the total evidence-binding count. A Level 2 PASS has no Blocker, P0, or P1. The full Level is not finally PASS until the caller-pinned `release-level-certifier.mjs` output is retained; record its path/size/SHA-256 when available.
