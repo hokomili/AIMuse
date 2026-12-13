@@ -1,0 +1,93 @@
+name: Verify the RC3 Windows installer
+on:
+  push:
+    branches: [codex/rc3-windows-installer]
+    paths: [.github/workflows/rc3-windows-installer.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    if: github.repository == 'hokomili/AIMuse'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download two checksum-pinned release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(
+            @{ Id = 875406624; Name = 'AIMuse-Setup.exe'; Hash = '5d709bb7344c199dabcbc2e9165ade52eca39df3d32a6ab5646c8bb40beef474' }
+            @{ Id = 875411947; Name = 'portable.zip'; Hash = '3135011d0c384d4d10b78782305621daf70aa7648ec109091d04955578ff0e8d' }
+          )
+          foreach ($f in $files) {
+            $uri = "$env:GITHUB_API_URL/repos/hokomili/AIMuse/releases/assets/$($f.Id)"
+            $headers = @{ Accept = 'application/octet-stream'; Authorization = "Bearer $env:GH_TOKEN" }
+            Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $f.Name
+            $actual = (Get-FileHash -LiteralPath $f.Name).Hash
+            if ($actual -ne $f.Hash) { throw 'Release asset hash mismatch' }
+            Write-Host "$($f.Name) SHA256 $actual"
+          }
+
+      - name: Install, compare payload, launch and uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path 'AIMuse-Setup.exe').Path
+          $root = Join-Path $env:LOCALAPPDATA 'aimuse'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\aimuse'
+          if ((Test-Path $root) -or (Test-Path $key)) { throw 'Requires a clean VM' }
+          function Check-Unsigned([string]$file) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            if ($sig.Status -ne 'NotSigned') { throw "Unexpected signature state $($sig.Status)" }
+            Write-Host "$([IO.Path]::GetFileName($file)) is unsigned as disclosed for this prerelease"
+          }
+          Check-Unsigned $setup
+          $install = Start-Process -FilePath $setup -ArgumentList '--silent' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Setup exit $($install.ExitCode)" }
+          $updater = Join-Path $root 'Update.exe'
+          $app = Join-Path $root 'app-0.1.0-rc3'
+          $exe = Join-Path $app 'AIMuse.exe'
+          if (!(Test-Path $updater -PathType Leaf)) { throw 'Missing updater' }
+          try {
+            $reg = Get-ItemProperty -LiteralPath $key
+            Write-Host "Registered $($reg.DisplayName) $($reg.DisplayVersion)"
+            Check-Unsigned $exe
+            $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path 'portable.zip').Path)
+            $count = 0
+            try {
+              foreach ($entry in $archive.Entries) {
+                if (!$entry.Name) { continue }
+                $file = [IO.Path]::GetFullPath((Join-Path $app $entry.FullName))
+                if (!$file.StartsWith($app + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected path' }
+                $stream = $entry.Open()
+                try { $expected = (Get-FileHash -InputStream $stream).Hash }
+                finally { $stream.Dispose() }
+                if ((Get-Item -LiteralPath $file).Length -ne $entry.Length -or (Get-FileHash -LiteralPath $file).Hash -ne $expected) {
+                  throw "Installed file mismatch $($entry.FullName)"
+                }
+                $count++
+              }
+            } finally { $archive.Dispose() }
+            if ($count -ne 83) { throw "Unexpected file count $count" }
+            Write-Host "Verified $count installed files against the frozen Windows ZIP"
+            $profileDir = Join-Path $env:RUNNER_TEMP 'aimuse-private'
+            $stdout = Join-Path $env:RUNNER_TEMP 'status.json'
+            $arguments = @('--cli','--profile',('"' + $profileDir + '"'),'--standalone','status')
+            $cli = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -RedirectStandardOutput $stdout
+            if (!$cli.WaitForExit(60000)) { throw 'Installed CLI did not exit' }
+            $cli.WaitForExit()
+            if ($cli.ExitCode -ne 0) { throw "Installed CLI exit $($cli.ExitCode)" }
+            $reply = Get-Content -Raw -LiteralPath $stdout | ConvertFrom-Json
+            if (!$reply.ok -or $reply.data.live -or !$reply.data.engine.running) { throw 'Installed CLI status failed' }
+            Write-Host 'Installed executable launched a standalone engine and exited cleanly'
+          } finally {
+            $remove = Start-Process -FilePath $updater -ArgumentList '--uninstall','--silent' -PassThru -Wait
+            if ($remove.ExitCode -ne 0) { throw "Uninstaller exit $($remove.ExitCode)" }
+            if ((Test-Path $exe) -or (Test-Path $key)) { throw 'Uninstall left installed app or registration' }
+            Write-Host 'Uninstall removed application and registration'
+          }
