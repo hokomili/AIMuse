@@ -8,9 +8,11 @@ import { MAX_INPUT, type Request } from './cli-arguments';
 import type { Reply } from './cli';
 import { atomicWriteFile } from './persistence';
 import { openRuntimeRoot, processIsAlive, readRuntimeFile, type PreparedRuntimeFileLocation } from './private-runtime-files';
+import { checkOutputSyntax } from './project-output';
 import { profileIdForPath } from './profile-identity';
 
 const stateSchema = z.object({
+  outputFolder: z.string().min(1).optional(),
   version: z.literal(1), instance: z.string().uuid(), pid: z.number().int().positive(),
   profile: z.string().regex(/^[A-F0-9]{64}$/), key: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
@@ -106,12 +108,12 @@ async function serve(socket: Socket, state: State, create: () => Peer) {
   }
 }
 
-export async function startLiveCli(userData: string, create: () => Peer) {
+export async function startLiveCli(userData: string, create: () => Peer, outputFolder?: string) {
   const location = await openRuntimeRoot(userData, 'cli-runtime', true);
   const profile = profileIdForPath(userData);
   const previous = await readState(location, profile);
   if (previous && processIsAlive(previous.pid)) throw new Error('Another running app owns this live CLI profile.');
-  const state: State = { version: 1, profile, instance: randomUUID(), key: nonce(), pid: process.pid };
+  const state: State = { version: 1, profile, outputFolder, instance: randomUUID(), key: nonce(), pid: process.pid };
   const sockets = new Set<Socket>();
   const tasks = new Set<Promise<void>>();
   const server = createServer(socket => {
@@ -151,7 +153,10 @@ function resolvePaths(request: Request) {
   const args = { ...request.args };
   for (const field of ['path', 'destination']) {
     const value = args[field];
-    if (typeof value === 'string' && value.length) args[field] = resolve(value);
+    if (typeof value === 'string' && value.length) {
+      if (field === 'destination' && /^export(?:_manage| |$)/.test(request.command)) checkOutputSyntax(value);
+      args[field] = resolve(value);
+    }
   }
   for (const field of ['paths', 'roots']) {
     const value = args[field];
@@ -160,7 +165,7 @@ function resolvePaths(request: Request) {
   return { ...request, args };
 }
 
-export async function connectLiveCli(userData: string) {
+export async function liveState(userData: string) {
   const unavailable = 'No running AIMuse app with live CLI support at ' + userData + '. Check --profile and start an updated app.';
   let state: State | undefined;
   try {
@@ -170,6 +175,12 @@ export async function connectLiveCli(userData: string) {
     throw error;
   }
   if (!state || !processIsAlive(state.pid)) throw new Error(unavailable);
+  return state;
+}
+
+export async function connectLiveCli(userData: string) {
+  const state = await liveState(userData);
+  const unavailable = 'Invalid AIMuse challenge.';
   const socket = createConnection(endpoint(state.instance));
   const pipe = new Channel(socket, 128 * 1024 * 1024);
   try {
@@ -184,6 +195,7 @@ export async function connectLiveCli(userData: string) {
     throw new Error('Could not authenticate the running AIMuse app. Check the selected profile.');
   }
   return {
+    outputFolder: state.outputFolder,
     close() { socket.destroy(); },
     async execute(request: Request): Promise<Reply> {
       const message = JSON.stringify(resolvePaths(request));

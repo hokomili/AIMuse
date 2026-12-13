@@ -6,9 +6,10 @@ import { StudioCommands } from './studio-commands';
 import { McpHost } from './mcp-host';
 import { createEphemeralMcpToken } from './mcp-ephemeral-authority';
 import { clearMcpRuntimeState, publishMcpRuntimeState, type McpRuntimeState } from './mcp-runtime-state';
+import { projectOutput } from './project-output';
 import { StudioRuntime, type StudioOptions } from './studio-runtime';
 
-export interface EngineRuntimeOptions extends StudioOptions { profileId: string; liveCli?: boolean; disableMcp?: boolean }
+export interface EngineRuntimeOptions extends StudioOptions { projectRoot?: string; profileId: string; liveCli?: boolean; disableMcp?: boolean }
 const ENGINE_ACTOR: Actor = { id: 'system-engine', kind: 'system', name: 'AIMuse Engine', color: '#64748b' };
 
 export class EngineRuntime extends StudioRuntime {
@@ -27,10 +28,14 @@ export class EngineRuntime extends StudioRuntime {
 
   override async start(): Promise<void> {
     if (this.started) return;
+    if (!this.desktop.outputFolder && !this.desktop.authorityPolicyPath && !this.desktop.hasLaunchPolicy) {
+      const profile = this.desktop.userDataPath;
+      this.authority.setExportFolder(profile, await projectOutput(profile, this.desktop.projectRoot));
+    }
     await super.start();
     if (this.desktop.liveCli) {
       try {
-        this.liveCli = await startLiveCli(this.options.userDataPath, () => CliSession.live(this, this.studio));
+        this.liveCli = await startLiveCli(this.options.userDataPath, () => CliSession.live(this, this.studio), this.authority.exportFolder);
       } catch (error) {
         if (this.desktop.disableMcp && this.options.mode === 'headless') { await super.stop(); throw error; }
         process.stderr.write('AIMuse live CLI unavailable: ' + String(error) + '\n');

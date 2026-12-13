@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 
-export const PRERELEASE_SCOPE = 'public-prerelease-rc3';
-export const PRERELEASE_VERSION = '0.1.0-rc.3';
-const PRERELEASE_CASES = ['RC3-studio-and-score', 'RC3-loop-and-variations', 'RC3-distribution-and-rollback'];
+export const PRERELEASE_SCOPE = 'public-prerelease-rc4';
+export const PRERELEASE_VERSION = '0.1.0-rc.4';
+const PRERELEASE_CASES = ['RC4-studio-and-score', 'RC4-loop-and-variations', 'RC4-distribution-and-rollback'];
 export const INTERNAL_RC_SCOPE = 'internal-agent-rc2';
 export const INTERNAL_RC_PLATFORMS = ['darwin-arm64', 'win32-x64'];
 export const INTERNAL_RC_EXCLUSIONS = ['full-v1', 'public-distribution', 'recording', 'physical-midi', 'third-party-hosting', 'compressed-codecs', 'pitch-preserving-stretch', 'broad-roadmap-expansion'];
@@ -38,7 +38,7 @@ export function releaseStages(contract, level, scope) {
   if (sourceScript !== 'verify:source' || unitScript !== 'test:unit:all' || 'rendererScript' in contract.prerelease ||
       stages[0]?.id !== 'verify-source' || stages.at(-1)?.id !== 'verify-package-after-release-artifacts' ||
       stages.some(stage => stage.id === 'verify-renderer' || stage.id === 'verify-tests')) {
-    throw new Error('RC3 source, archive or unit gate changed.');
+    throw new Error('RC4 source, archive or unit gate changed.');
   }
   stages[0] = { ...stages[0], command: { type: 'npm-script', name: sourceScript } };
   stages.push({ id: 'verify-tests', command: { type: 'npm-script', name: unitScript }, packageSubjectRequired: true });
@@ -48,13 +48,13 @@ export function releaseStages(contract, level, scope) {
 // declared. No password, token or private key belongs in a command receipt.
 function distributionPolicy(platform, selection) {
   if (platform === 'win32') {
-    if (selection?.mode !== 'unsigned-with-checksums') throw new Error('RC3 requires explicit unsigned Windows consent.');
+    if (selection?.mode !== 'unsigned-with-checksums') throw new Error('RC4 requires explicit unsigned Windows consent.');
     return { mode: 'unsigned-with-checksums' };
   }
   const { identity, profile, keychain } = selection ?? {};
   if (!/^Developer ID Application: [^\r\n]+ \([A-Z0-9]{10}\)$/u.test(identity ?? '') ||
       !/^[a-zA-Z0-9._-]{1,128}$/u.test(profile ?? '') || !/^\/[^\r\n\0]+\.keychain-db$/u.test(keychain ?? '')) {
-    throw new Error('RC3 requires a Developer ID Application name, notary profile and absolute Keychain path.');
+    throw new Error('RC4 requires a Developer ID Application name, notary profile and absolute Keychain path.');
   }
   return { mode: 'developer-id-notarized', identity, profile, keychain };
 }
@@ -83,7 +83,7 @@ export function createScopeSelection({ scope, platform, architecture, distributi
     const spec = contract.prerelease;
     if (spec?.id !== scope || spec.version !== PRERELEASE_VERSION || spec.verdict !== 'PRERELEASE_PLATFORM_PASS' ||
         spec.globalRcPassFromSinglePlatform !== false || stableStringify(spec.additionalCaseIds) !== stableStringify(PRERELEASE_CASES)) {
-      throw new Error('RC3 platform contract changed.');
+      throw new Error('RC4 platform contract changed.');
     }
     const base = createScopeSelection({ scope: INTERNAL_RC_SCOPE, platform, architecture }, contract);
     const cleanup = INTERNAL_RC_CASES.slice(-2);
@@ -94,7 +94,7 @@ export function createScopeSelection({ scope, platform, architecture, distributi
       excludedScope: base.excludedScope.filter(item => item !== 'public-distribution'),
     };
   }
-  if (scope !== INTERNAL_RC_SCOPE || distribution !== undefined) throw new Error('Level 3 requires explicit --scope=internal-agent-rc2 or public-prerelease-rc3.');
+  if (scope !== INTERNAL_RC_SCOPE || distribution !== undefined) throw new Error('Level 3 requires explicit --scope=internal-agent-rc2 or public-prerelease-rc4.');
   const platformKey = `${platform}-${architecture}`;
   if (!INTERNAL_RC_PLATFORMS.includes(platformKey)) throw new Error(`Unsupported internal RC platform: ${platformKey}`);
   if (contract.internalRc?.id !== INTERNAL_RC_SCOPE || contract.internalRc.schemaVersion !== 3 || contract.internalRc.verdict !== 'INTERNAL_RC_PLATFORM_PASS' || contract.internalRc.globalRcPassFromSinglePlatform !== false || contract.internalRc.fullV1AndPublicDistribution !== false || stableStringify(contract.internalRc.requiredPlatforms) !== stableStringify(INTERNAL_RC_PLATFORMS) || stableStringify(contract.certification?.['3']?.requiredCaseIds) !== stableStringify(INTERNAL_RC_CASES) || stableStringify(contract.certification?.['3']?.windowsAdditionalCaseIds) !== stableStringify(['RC-F-03']) || stableStringify(contract.internalRc.artifactKinds) !== stableStringify(INTERNAL_RC_ARTIFACT_KINDS)) throw new Error('Frozen internal RC contract cases/platforms/artifact kinds changed.');

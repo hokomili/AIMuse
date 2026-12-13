@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-rc.4
+
+- Allow policy-based launchers to enable export replacement within an existing policy write root while retaining read restrictions and runtime limits.
+- Give each project a dedicated [export folder](docs/CLI.md#project-exports) on Mac and Windows. Re-export with explicit overwrite intent in standalone or live sessions. Keep native projects and other destinations separately protected.
+
 ## 0.1.0-rc.3
 
 - Make the [CLI](docs/CLI.md) the default for agents. Add `--where`, separate project and personal profiles, automatic live selection, `tools` and `stream`. Headless engines now require `--with-mcp` or a connection-file request to start MCP.

@@ -69,7 +69,7 @@ The default comparison is HEAD. A clean checkout has no pending changes. Explici
 
 When only tests and documentation changed, the planner narrows edits wholly inside direct `it` or `test` bodies to their declaration lines. A change in shared setup, a deletion, an ambiguous table or a new file keeps the file selected. Explicit file paths always select the whole file unless a line or title filter is supplied.
 
-Shared inputs can affect a whole layer. Review the plan before a complete check. `npm run test:unit:all` runs platform Vitest. `npm run verify:all` adds typecheck and lint. The default, broad fallback, CI and release commands on Mac and Windows omit standalone browser regression. Use `npm run test:renderer:headless` only for an explicitly requested complete browser investigation. RC3 still requires packaged Electron smoke, platform native and audio checks and distribution verification. Reuse valid results and explain any necessary full repeat first.
+Shared inputs can affect a whole layer. Review the plan before a complete check. `npm run test:unit:all` runs platform Vitest. `npm run verify:all` adds typecheck and lint. The default, broad fallback, CI and release commands on Mac and Windows omit standalone browser regression. Use `npm run test:renderer:headless` only for an explicitly requested complete browser investigation. RC4 still requires packaged Electron smoke, platform native and audio checks and distribution verification. Reuse valid results and explain any necessary full repeat first.
 
 For a single behavior, select by title.
 

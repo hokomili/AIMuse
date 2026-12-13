@@ -11,8 +11,10 @@ const windows = { platform: 'win32', architecture: 'x64', scope: PRERELEASE_SCOP
 const distribution = { identity: 'Developer ID Application: Fixture (ABCDE12345)', profile: 'fixture', keychain: '/keys/login.keychain-db' };
 const unsigned = { mode: 'unsigned-with-checksums' };
 
-describe('joint RC3 prerelease', () => {
+describe('joint RC4 prerelease', () => {
   it('requires Vitest after archive checks and keeps standalone browser regression outside the release', () => {
+    expect(contract.prerelease.version).toBe(JSON.parse(readFileSync('package.json', 'utf8')).version);
+    expect(() => createScopeSelection({ ...windows, scope: 'public-prerelease-rc3', distribution: unsigned }, contract)).toThrow();
     const unchanged = releaseStages(contract, 3, INTERNAL_RC_SCOPE);
     const stages = releaseStages(contract, 3, PRERELEASE_SCOPE);
     expect(stages[0]).toEqual({ ...unchanged[0], command: { type: 'npm-script', name: 'verify:source' } });

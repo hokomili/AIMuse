@@ -14,7 +14,7 @@ import { PluginManager } from './plugin-manager';
 import { ProjectService } from './project-service';
 import { TransactionTraceStore } from './trace-store';
 
-export interface StudioOptions { createDefault?: boolean; userDataPath: string; appVersion: string; nativeAudioBinary?: string; pluginScannerBinary?: string; playbackRenderWorker?: string; authorityPolicyPath?: string; mode: 'headless' | 'interactive' }
+export interface StudioOptions { hasLaunchPolicy?: boolean; outputFolder?: string; createDefault?: boolean; userDataPath: string; appVersion: string; nativeAudioBinary?: string; pluginScannerBinary?: string; playbackRenderWorker?: string; authorityPolicyPath?: string; mode: 'headless' | 'interactive' }
 
 /** Project, rendering and job lifetime shared by the CLI and desktop. */
 export class StudioRuntime {
@@ -55,6 +55,11 @@ export class StudioRuntime {
       if (!installed.installed) throw new Error(`Authority policy was rejected: ${installed.reason}`);
     }
 
+    if (this.options.outputFolder) {
+      const { userDataPath, outputFolder, authorityPolicyPath, hasLaunchPolicy } = this.options;
+      if (authorityPolicyPath || hasLaunchPolicy) await this.authority.setPolicyExportFolder(userDataPath, outputFolder);
+      else this.authority.setExportFolder(userDataPath, outputFolder);
+    }
     await this.audio.start();
     await this.projects.initialize({ createDefault: this.options.createDefault });
     this.activeVariantRenders.resume();

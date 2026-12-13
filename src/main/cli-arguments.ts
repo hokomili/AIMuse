@@ -1,5 +1,6 @@
 import { open } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
+import { outputDirectory, projectOutput } from './project-output';
 import { cliProfile, type CliProfile, type CliMode, type Target } from './cli-profile';
 
 export const CLI_HELP = `AIMuse — local music and sound design
@@ -25,9 +26,10 @@ export const CLI_HELP = `AIMuse — local music and sound design
   --live                         Require the selected running app (alone, the personal app)
   --standalone                   Use only the selected offline workspace
   --project-id ID                Target a specific open project
+  --trust-output-folder DIR      Export only, including explicit replacement under DIR
   --trust-folder DIR             Permit reads and new writes under DIR (repeatable)
   --overwrite-path PATH          Also permit replacement of this exact destination
-  --authority-policy FILE        Use a policy instead of path grants
+  --authority-policy FILE        Use policy roots and limits for all grants
   --audio                        Enable native playback for a session
 
 Examples
@@ -50,6 +52,7 @@ export interface Launch extends CliProfile {
   trust: string[];
   overwrite: string[];
   policy?: string;
+  outputFolder?: string;
   audio: boolean;
 }
 export interface Request { command: string; args: Record<string, unknown>; id?: string | number; wait?: boolean }
@@ -141,6 +144,9 @@ export async function parseCli(input: string[]): Promise<{ launch: Launch; reque
         }
         break;
       }
+      case 'trustOutputFolder':
+        if (flags.outputFolder) throw new Error('Choose a single output folder.');
+        flags.outputFolder = value(); break;
       case 'trustFolder': flags.trust.push(resolve(value())); break;
       case 'overwritePath': flags.overwrite.push(resolve(value())); break;
       case 'authorityPolicy': flags.policy = resolve(value()); break;
@@ -165,6 +171,8 @@ export async function parseCli(input: string[]): Promise<{ launch: Launch; reque
     }
   }
   if (launch.policy && (launch.trust.length || launch.overwrite.length)) throw new Error('Use either a policy or path grants.');
+  if (launch.outputFolder) launch.outputFolder = outputDirectory(launch.outputFolder, launch.projectRoot);
+  else if (launch.projectRoot && !launch.live && !launch.policy) launch.outputFolder = await projectOutput(launch.profile, launch.projectRoot);
   const verb = words.shift() ?? 'help';
   const command = verb === 'stream' ? 'session' : verb === 'tools' ? 'commands' : verb;
   if (command === 'project' && ['open', 'save', 'new'].includes(words[0])) {

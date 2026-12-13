@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { AuthorityDecision, AuthorityPolicy, AuthorityUsage } from '@aimuse/core';
+import { ownedOutput } from './project-output';
 import { canonicalizePath } from './persistence';
 
 const PolicySchema = z.object({
@@ -14,6 +15,29 @@ function within(root: string, path: string): boolean { const value = relative(ro
 
 export class AuthorityManager {
   private policy?: AuthorityPolicy;
+  private output?: { folder: string; profile: string };
+
+  // Owner-side launch configuration only. Never add an output folder to
+  // readRoots/writeRoots or accept one in a client request or policy document.
+  setExportFolder(profile: string, folder?: string) {
+    this.output = folder ? { profile, folder } : undefined;
+  }
+
+  async setPolicyExportFolder(profile: string, folder: string) {
+    // This is an explicit launch-only addition to the existing write policy.
+    // Keep general overwrite authority unchanged, including for native saves.
+    const decision = await this.file(folder, 'write', false);
+    if (!decision.allowed) throw new Error('The output folder requires an active policy write root. ' + decision.reason);
+    this.setExportFolder(profile, folder);
+  }
+
+  get exportFolder() { return this.output?.folder; }
+
+  async exportRoot(target: string) {
+    if (!this.output || (this.policy && !this.active().allowed)) return;
+    return ownedOutput(this.output.folder, this.output.profile, target);
+  }
+
   private usage?: AuthorityUsage;
   private readRoots: string[] = [];
   private writeRoots: string[] = [];
@@ -23,6 +47,7 @@ export class AuthorityManager {
     try {
       const parsed = PolicySchema.parse(value) as AuthorityPolicy;
       if (new Date(parsed.expiresAt).getTime() <= Date.now()) return { installed: false, reason: 'Authority policy has expired.' };
+      this.output = undefined;
       this.policy = structuredClone(parsed);
       this.usage = { startedAt: new Date().toISOString() };
       this.readRoots = await Promise.all(parsed.readRoots.map(canonicalizePath)).then((paths) => paths.map(normalized));
@@ -34,7 +59,7 @@ export class AuthorityManager {
     }
   }
 
-  clear(): void { this.policy = undefined; this.usage = undefined; this.readRoots = []; this.writeRoots = []; this.overwritePaths.clear(); }
+  clear(): void { this.output = undefined; this.policy = undefined; this.usage = undefined; this.readRoots = []; this.writeRoots = []; this.overwritePaths.clear(); }
 
   snapshot(): { policy?: AuthorityPolicy; usage?: AuthorityUsage } { return { policy: this.policy ? structuredClone(this.policy) : undefined, usage: this.usage ? structuredClone(this.usage) : undefined }; }
 

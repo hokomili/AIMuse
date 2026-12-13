@@ -11,7 +11,10 @@ import { RetainedExportReportRequestSchema } from '../common/export-reports';
 import { captureRetainedVariantInspectionRequest } from '../common/retained-variant-inspection';
 import { StudioRuntime } from './studio-runtime';
 import { atomicWriteFile } from './persistence';
-import { connectLiveCli } from './live-cli';
+import { connectLiveCli, liveState } from './live-cli';
+import { readAuthorityPolicyFile } from './authority-policy-file';
+import { AuthorityManager } from './authority-manager';
+import { defaultOutput } from './project-output';
 import { nativeExecutableName } from './platform';
 
 interface CliOptions { sourceEntry?: string; version: string; nativeDirectory: string; playbackRenderWorker?: string }
@@ -320,10 +323,24 @@ export async function runCli(argv: string[], options: CliOptions): Promise<numbe
   try {
     if (argv.length === 1 && argv[0] === '--version') { await output(options.version); return 0; }
     const { launch, request } = await parseCli(argv);
+    const ownerOutput = (folder?: string) => {
+      const effective = folder === 'project-default' ? launch.projectRoot && defaultOutput(launch.projectRoot) : folder;
+      if (launch.outputFolder && launch.live && launch.outputFolder !== effective) {
+        throw new Error('Live authority belongs to the running app. Its output folder does not match.');
+      }
+      return effective;
+    };
     if (launch.where) {
+      if (launch.policy && launch.outputFolder) {
+        const authority = new AuthorityManager();
+        const installed = await authority.install(await readAuthorityPolicyFile(launch.policy));
+        if (!installed.installed) throw new Error(installed.reason);
+        await authority.setPolicyExportFolder(launch.profile, launch.outputFolder);
+      }
+      const outputFolder = launch.live ? ownerOutput((await liveState(launch.profile)).outputFolder) : launch.outputFolder;
       await output({ version: options.version, executable: options.sourceEntry ?? process.execPath,
         build: options.sourceEntry ? 'development-source' : 'desktop', transport: 'cli',
-        scope: launch.scope, projectRoot: launch.projectRoot, profile: launch.profile, workspace: launch.workspace,
+        scope: launch.scope, outputFolder: outputFolder ?? null, projectRoot: launch.projectRoot, profile: launch.profile, workspace: launch.workspace,
         mode: launch.live ? 'live' : 'standalone' });
       return 0;
     }
@@ -332,6 +349,7 @@ export async function runCli(argv: string[], options: CliOptions): Promise<numbe
       if (request.command === 'session') empty.parse(request.args);
       const client = await connectLiveCli(launch.profile);
       try {
+        ownerOutput(client.outputFolder);
         if (request.command === 'session') return await stream(client);
         const reply = await client.execute(request);
         await output(reply);
@@ -340,7 +358,7 @@ export async function runCli(argv: string[], options: CliOptions): Promise<numbe
     }
     const profile = launch.workspace;
     const runtime = new StudioRuntime({
-      userDataPath: profile, mode: 'headless', appVersion: options.version, createDefault: false, authorityPolicyPath: launch.policy,
+      userDataPath: profile, outputFolder: launch.outputFolder, mode: 'headless', appVersion: options.version, createDefault: false, authorityPolicyPath: launch.policy,
       nativeAudioBinary: launch.audio ? join(options.nativeDirectory, nativeExecutableName('aimuse-audio')) : undefined,
       pluginScannerBinary: join(options.nativeDirectory, nativeExecutableName('aimuse-plugin-scanner')),
       playbackRenderWorker: options.playbackRenderWorker,

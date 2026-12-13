@@ -503,7 +503,7 @@
     "fullV1AndPublicDistribution": false
   },
   "prerelease": {
-    "id": "public-prerelease-rc3",
+    "id": "public-prerelease-rc4",
     "sourceScript": "verify:source",
     "unitScript": "test:unit:all",
     "windowsExecutionStub": {
@@ -511,11 +511,11 @@
       "templateSha256": "D823E6D954F7E445FBBB5C04E40A39CF248A3621F9ECCBAFDF3F0F1E7ACB11DD",
       "builderSha256": "9278FE28AC434FDE0BE3A10788DC13AD92A28940ED70A52F86D9D69435599349"
     },
-    "version": "0.1.0-rc.3",
+    "version": "0.1.0-rc.4",
     "additionalCaseIds": [
-      "RC3-studio-and-score",
-      "RC3-loop-and-variations",
-      "RC3-distribution-and-rollback"
+      "RC4-studio-and-score",
+      "RC4-loop-and-variations",
+      "RC4-distribution-and-rollback"
     ],
     "verdict": "PRERELEASE_PLATFORM_PASS",
     "globalRcPassFromSinglePlatform": false

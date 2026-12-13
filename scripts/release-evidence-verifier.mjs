@@ -505,7 +505,7 @@ export async function verifyReleaseEvidence({
     if (inputs.scopeSelection.id === PRERELEASE_SCOPE && inputs.scopeSelection.platform === 'darwin') {
       const signature = packageResult.manifest.subject.signature;
       const team = inputs.scopeSelection.distribution.identity.slice(-11, -1);
-      if (signature.kind !== 'identity' || signature.valid !== true || signature.teamIdentifier !== team) throw new Error('RC3 Mac package signer mismatch.');
+      if (signature.kind !== 'identity' || signature.valid !== true || signature.teamIdentifier !== team) throw new Error('RC4 Mac package signer mismatch.');
     }
     const subject = { manifest: packageResult.manifest, sha256: subjectBinding.sha256 };
     packageContent = await (dependencies.verifyFrozenPackageContent ?? verifyFrozenPackageContent)({ inputs, contract, subject, reference: observations.packageContent });
@@ -561,7 +561,7 @@ export async function verifyReleaseEvidence({
       'A full level result requires the certified test cases through isolated MCP, native Computer Use, both cross-surface directions, cleanup, and final package re-verification.',
       'An ad-hoc signature does not earn Developer ID, Gatekeeper, notarization, stapling, updater, or distribution claims.',
       ...(inputs.level === 3 ? [`This declaration covers only ${inputs.scopeSelection.platformKey}; the other mandatory RC platform remains unearned.`, inputs.scopeSelection.id === PRERELEASE_SCOPE
-        ? 'RC3 also requires both platforms, user sign-off and disclosure of unsigned Windows downloads.'
+        ? 'RC4 also requires both platforms, user sign-off and disclosure of unsigned Windows downloads.'
         : 'Scoped internal-agent RC evidence does not certify full stable-v1 or public distribution.'] : []),
     ],
   };

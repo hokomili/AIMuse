@@ -96,7 +96,11 @@ it('runs a complete agent session without an SDK, Electron, a listener, or impli
 }, 30000);
 
 it('edits the attached editor’s unsaved project through a separate CLI process with MCP disabled', async () => {
-  const profile = await mkdtemp(join(tmpdir(), 'aimuse-live-'));
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'aimuse-live-')));
+  const root = join(home, 'Project');
+  await mkdir(root);
+  vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', home);
+  const { profile } = await cliProfile({ scope: 'project', path: root });
   const runtime = new EngineRuntime({ userDataPath: profile, profileId: profileIdForPath(profile),
     mode: 'interactive', appVersion: 'test', liveCli: true, disableMcp: true });
   const p = runtime.projects;
@@ -120,7 +124,7 @@ it('edits the attached editor’s unsaved project through a separate CLI process
     const project = p.getActiveProject()!;
     const trackId = project.trackOrder[0];
     const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(guard),
-      'scripts/aimuse.mjs', '--profile', profile, 'stream'], { windowsHide: true });
+      'scripts/aimuse.mjs', '--project', root, '--live', 'stream'], { windowsHide: true });
     const done = once(child, 'close');
     let errors = '';
     child.stderr.on('data', chunk => { errors += String(chunk); });
@@ -150,7 +154,20 @@ it('edits the attached editor’s unsaved project through a separate CLI process
       expect(await call('undo')).toMatchObject({ ok: true, data: { status: 'committed' } });
       expect(p.getActiveProject()!.tracks[trackId].pan).toBe(-0.25);
       expect(await call('new', { name: 'Alternative' })).toMatchObject({ data: { activeProjectId: project.id, background: true } });
-      const approval = await call('save', { path: join(profile, 'requested.aimuse') });
+      const folder = join(root, 'output', 'aimuse');
+      const destination = join(folder, 'Nested', 'song.mid');
+      const midi = (overwrite: boolean) => call('export midi', { destination, overwrite });
+      expect(await midi(false)).toMatchObject({ ok: true, data: { status: 'completed' } });
+      await writeFile(destination, 'old export');
+      expect(await midi(true)).toMatchObject({ ok: true, data: { status: 'completed' } });
+      expect((await readFile(destination)).toString('ascii', 0, 4)).toBe('MThd');
+      const outside = join(root, 'elsewhere.mid');
+      expect(await call('export midi', { destination: outside, trustOutputFolder: root })).toMatchObject({ ok: false });
+      const refused = await call('export midi', { destination: outside, overwrite: true });
+      expect(refused.error).toBe('approval_required');
+      p.resolveJob(refused.data.jobId, 'deny');
+      await expect(readFile(outside)).rejects.toMatchObject({ code: 'ENOENT' });
+      const approval = await call('save', { path: join(folder, 'requested.aimuse') });
       expect(approval).toMatchObject({ ok: false, error: 'approval_required' });
       expect(p.getJob(approval.data.jobId)?.status).toBe('waiting-for-user');
       p.resolveJob(approval.data.jobId, 'deny');
@@ -165,7 +182,8 @@ it('edits the attached editor’s unsaved project through a separate CLI process
     }
   } finally {
     await runtime.stop();
-    await rm(profile, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
   }
   await expect(connectLiveCli(profile)).rejects.toThrow('No running AIMuse');
 }, 45000);

@@ -1,6 +1,8 @@
 # Authority and approval boundaries
 
-An external agent has no ambient authority. AIMuse can install one versioned policy for the lifetime of an engine process. Missing policy, expiry, runtime exhaustion, or an operation outside policy produces either an owner-scoped approval job or an explicit refusal—never an implicit grant.
+AIMuse distinguishes export-only permission from its general file policy. Operations outside the applicable authority require an owner-scoped approval or fail explicitly.
+
+In RC4, a project launch [selects one output folder](CLI.md#project-exports). Only the engine can install this grant. The CLI and MCP share its export manager. Exports under that folder require explicit overwrite intent to replace files. The engine stages output privately and checks each destination again before publishing it, including generated filenames and manifests. The grant adds no general read, write, delete, native project or pack authority. A custom launch policy disables automatic selection. An explicit output folder must be inside one of its write roots. Expiry and runtime limits apply through publication. Changing or clearing the policy revokes the export grant.
 
 The [CLI](CLI.md) uses a new agent identity per connection. Standalone callers can supply a policy file or explicit directory and overwrite grants at launch. A standalone request needing human review is cancelled. A live request stays pending for a person in the app. Neither command input nor a live connection can install a new policy or approve a job.
 

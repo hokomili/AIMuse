@@ -6,7 +6,7 @@ The release ladder mirrors the intended AIDraw discipline. [TESTING.md](TESTING.
 
 The October25 [frozen internal-agent RC2 scope](RELEASE_SCOPE.md) selects RC-A–F for `0.1.0-rc.2`. Preparation includes focused non-CU fixes/checks and one identified local candidate, then stops before RC testing. Production compressed codecs, pitch-preserving stretch, broad live/PDC/interchange/parity expansion and the established recording/physical-MIDI/third-party-hosting deferrals are later scope. Existing supported behavior and negative unsupported-operation/authority/legacy checks remain. Formal evidence mechanics below apply only to separately authorized runs; preparation invoked none. The remaining RC2 test uses [the scope-bound schema3 protocol](testing/INTERNAL_RC_FORMAL.md). Full-DAW/stable-v1 and public-distribution requirements remain later gates.
 
-Everyday `npm test` and `npm run verify` select affected work. The formal runner requires typecheck, lint and full platform Vitest. Standalone browser checks are opt-in on both platforms. Packaged Electron smoke remains mandatory for Level 2 and RC3. Never prepend a second full run. For the joint RC3, [reuse valid evidence](TESTING.md#focused-release-follow-up) on both hosts. Keep the original failures, rerun only the affected checks and verify each shipped build independently. Explain why a full rerun is necessary to the user before starting one. [RC3](RC3.md) defines distribution, native, listening and user sign-off requirements.
+Everyday `npm test` and `npm run verify` select affected work. The formal runner requires typecheck, lint and full platform Vitest. Standalone browser checks are opt-in on both platforms. Packaged Electron smoke remains mandatory for Level 2 and RC4. Never prepend a second full run. For the joint RC4, [reuse valid evidence](TESTING.md#focused-release-follow-up) on both hosts. Keep the original failures, rerun only the affected checks and verify each shipped build independently. Explain why a full rerun is necessary to the user before starting one. [RC4](RC4.md) defines distribution, native, listening and user sign-off requirements.
 
 ## Smoke
 
@@ -39,9 +39,9 @@ The automated command is not a Level 2 result. The same protected run becomes Le
 
 The 2026-08-10 arm64 Level 2 result remains a strict historical result for its exact ad-hoc subject only. It does not certify this changed candidate or waive Level 3, signing/notarization, physical hardware, codec, or plug-in-hosting gates.
 
-## Joint RC3 prerelease
+## Joint RC4 prerelease
 
-Use [the RC3 declaration and acceptance cases](RC3.md#building-the-prerelease) for public prerelease testing. The Level 3 scope `public-prerelease-rc3` adds editor, agent, audio and platform distribution evidence to the existing regression and artifact checks. Both hosts must pass on identical source. Windows downloads are unsigned for this prerelease only. The Mac distribution requirements below remain in force.
+Use [the RC4 declaration and acceptance cases](RC4.md#building-the-prerelease) for public prerelease testing. The Level 3 scope `public-prerelease-rc4` adds editor, agent, audio and platform distribution evidence to the existing regression and artifact checks. Both hosts must pass on identical source. Windows downloads are unsigned for this prerelease only. The Mac distribution requirements below remain in force.
 
 ## Frozen internal RC automation
 

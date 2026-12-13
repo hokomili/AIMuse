@@ -1,7 +1,7 @@
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { profileIdForPath } from './profile-identity';
+import { projectProfile } from './project-output';
 
 export type Target = { scope: 'project' | 'profile'; path: string } | { scope: 'personal' };
 export type CliMode = 'live' | 'standalone';
@@ -53,7 +53,7 @@ export async function cliProfile(target?: Target, mode?: CliMode, cwd = process.
     projectRoot = await realpath(resolve(cwd, target.path));
     if (!(await stat(projectRoot)).isDirectory()) throw new Error('--project needs an existing directory.');
     const parent = join(store, 'project-profiles');
-    profile = join(parent, profileIdForPath(projectRoot).slice(0, 24).toLowerCase());
+    profile = projectProfile(projectRoot, home);
     for (const dir of [store, parent, profile]) await checkDirectory(dir);
   } else {
     profile = target.scope === 'personal' ? personalApp(home) : resolve(cwd, target.path);

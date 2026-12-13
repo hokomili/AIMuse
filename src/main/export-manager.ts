@@ -8,6 +8,8 @@ import type { ExportRequest } from '../common/contracts';
 import { masterPeakLimiterRequest, type MasterPeakLimiterSettings } from '../common/master-peak-limiter';
 import { validateRetainedExportReport } from '../common/export-reports';
 import { AudioEngineController } from './audio-engine';
+import { checkOutputSyntax } from './project-output';
+import { scopedExport } from './scoped-export';
 import { AuthorityManager } from './authority-manager';
 import { atomicWriteFile, packProjectFolder } from './persistence';
 import { ProjectService } from './project-service';
@@ -135,8 +137,44 @@ export class ExportManager {
 
   private async execute(jobId: Id, request: ExportRequest, actor: Actor, authorityOverride: boolean): Promise<void> {
     let executionStarted = false;
-    try { const target = effectiveDestination(request); const effectiveRequest = { ...request, destination: target }; const targetExists = await exists(target); if (actor.kind === 'agent' && !authorityOverride) { const decision = await this.authority.file(target, 'write', targetExists); const current = this.projects.getJob(jobId); if (!current || current.status === 'cancelled') return; if (!decision.allowed) { this.projects.upsertJob({ ...current, status: 'waiting-for-user', message: decision.reason ?? 'Export requires approval.', updatedAt: nowIso(), approval: { kind: decision.approvalKind ?? 'file-write', summary: `${actor.name} requests a ${request.kind} export.`, request: { destination: target, kind: request.kind, format: request.format, overwrite: request.overwrite, existedAtReview: targetExists, ...(request.includeCues ? { includeCues: true } : {}) }, expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() } }); return; } } if (targetExists && !request.overwrite) throw new Error('Export destination exists and overwrite was not explicitly requested.'); const project = this.projects.getProject(request.projectId); if (!project) throw new Error('Project is not open.'); const runnable = this.projects.getJob(jobId); if (!runnable || runnable.status === 'cancelled') return; executionStarted = true; const reportExecution = this.reportExecutions.get(jobId); if (reportExecution) reportExecution.source = { name: project.name, revision: project.revision }; this.projects.upsertJob({ ...runnable, status: 'running', progress: 0.03, message: `Exporting ${request.kind}…`, updatedAt: nowIso(), approval: undefined }); let report: ExportReport;
-      if (request.kind === 'master') report = await this.master(project, effectiveRequest); else if (request.kind === 'stems') report = await this.stems(project, effectiveRequest, jobId); else if (request.kind === 'midi') { if (request.startTick !== undefined || request.endTick !== undefined) throw new Error('MIDI export currently uses the full arrangement; tick ranges are only supported for audio exports.'); const encoded = encodeMidi(project, request.trackIds); await atomicWriteFile(target, encoded.data); report = { destination: target, warnings: encoded.warnings }; } else if (request.kind === 'dawproject') { if (request.startTick !== undefined || request.endTick !== undefined || request.trackIds !== undefined) throw new Error('DAWproject export currently uses the complete project; track and tick-range filters are unavailable.'); const value = await writeDawProject(project, target, assetId => this.projects.getAssetSource(project.id, assetId)); report = { destination: value.destination, warnings: value.fallbackReport ? value.fallbackReport.split('\n') : [], fallbackReport: value.fallbackReport }; } else if (request.kind === 'sfx-batch') report = await this.sfx(project, effectiveRequest, jobId); else report = await this.pack(project, effectiveRequest, actor);
+    try {
+      const target = effectiveDestination(request);
+      const effectiveRequest = { ...request, destination: target };
+      const targetExists = await exists(target);
+      let outputRoot: string | undefined;
+      if (actor.kind === 'agent' && !authorityOverride) {
+        if (request.kind !== 'pack' && this.authority.exportFolder) {
+          checkOutputSyntax(request.destination);
+          outputRoot = await this.authority.exportRoot(target);
+        }
+        if (!outputRoot) {
+          const decision = await this.authority.file(target, 'write', targetExists);
+          const current = this.projects.getJob(jobId);
+          if (!current || current.status === 'cancelled') return;
+          if (!decision.allowed) {
+            this.projects.upsertJob({ ...current, status: 'waiting-for-user',
+              message: decision.reason ?? 'Export requires approval.', updatedAt: nowIso(),
+              approval: { kind: decision.approvalKind ?? 'file-write', summary: `${actor.name} requests a ${request.kind} export.`,
+                request: { destination: target, kind: request.kind, format: request.format, overwrite: request.overwrite,
+                  existedAtReview: targetExists, ...(request.includeCues ? { includeCues: true } : {}) },
+                expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() } });
+            return;
+          }
+        }
+      }
+      if (targetExists && !request.overwrite) throw new Error('Export destination exists and overwrite was not explicitly requested.');
+      const project = this.projects.getProject(request.projectId);
+      if (!project) throw new Error('Project is not open.');
+      const runnable = this.projects.getJob(jobId);
+      if (!runnable || runnable.status === 'cancelled') return;
+      executionStarted = true;
+      const reportExecution = this.reportExecutions.get(jobId);
+      if (reportExecution) reportExecution.source = { name: project.name, revision: project.revision };
+      this.projects.upsertJob({ ...runnable, status: 'running', progress: 0.03, message: `Exporting ${request.kind}…`, updatedAt: nowIso(), approval: undefined });
+      const render = (value: ExportRequest) => this.renderExport(project, value, jobId, actor);
+      const report = outputRoot
+        ? await scopedExport(this.authority, outputRoot, effectiveRequest, render, () => this.projects.getJob(jobId)?.status === 'cancelled')
+        : await render(effectiveRequest);
       const current = this.projects.getJob(jobId)!;
       if (current.status === 'cancelled') {
         this.projects.upsertJob({ ...current, cancellable: false, progress: 1, message: `Export cancellation remained terminal after ${request.kind} output completed. The output remains at its destination.`, updatedAt: nowIso(), error: undefined, result: { ...jobResult(current), ...report, request, partial: exportPartial(request, 'retained', true) } });
@@ -150,6 +188,26 @@ export class ExportManager {
         return;
       }
       this.projects.upsertJob({ ...current, status: 'failed', cancellable: false, message, updatedAt: nowIso(), result: { ...jobResult(current), request, partial: exportPartial(request, executionStarted ? 'may-be-partial' : 'unchanged', executionStarted) }, error: { code: error instanceof UnsupportedAudioRenderError ? error.code : 'export-failed', message, retryable: !(error instanceof UnsupportedAudioRenderError) } });
+    }
+  }
+
+  private async renderExport(project: AIMuseProject, request: ExportRequest, jobId: Id, actor: Actor): Promise<ExportReport> {
+    switch (request.kind) {
+      case 'master': return this.master(project, request);
+      case 'stems': return this.stems(project, request, jobId);
+      case 'sfx-batch': return this.sfx(project, request, jobId);
+      case 'pack': return this.pack(project, request, actor);
+      case 'midi': {
+        if (request.startTick !== undefined || request.endTick !== undefined) throw new Error('MIDI export currently uses the full arrangement; tick ranges are only supported for audio exports.');
+        const encoded = encodeMidi(project, request.trackIds);
+        await atomicWriteFile(request.destination, encoded.data);
+        return { destination: request.destination, warnings: encoded.warnings };
+      }
+      case 'dawproject': {
+        if (request.startTick !== undefined || request.endTick !== undefined || request.trackIds !== undefined) throw new Error('DAWproject export currently uses the complete project; track and tick-range filters are unavailable.');
+        const value = await writeDawProject(project, request.destination, assetId => this.projects.getAssetSource(project.id, assetId));
+        return { destination: value.destination, warnings: value.fallbackReport ? value.fallbackReport.split('\n') : [], fallbackReport: value.fallbackReport };
+      }
     }
   }
 

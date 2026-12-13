@@ -28,6 +28,20 @@ describe('AuthorityManager', () => {
     };
   }
 
+  it('limits export replacement to a policy write root for the policy lifetime', async () => {
+    const authority = new AuthorityManager();
+    const output = join(approved, 'cues');
+    const existing = join(output, 'music.wav');
+    await authority.install({ ...policy(), readRoots: [root] });
+    await expect(authority.setPolicyExportFolder(root, root)).rejects.toThrow('write root');
+    await authority.setPolicyExportFolder(root, output);
+    expect(await authority.exportRoot(existing)).toBe(output);
+    expect(await authority.exportRoot(join(approved, 'other.wav'))).toBeUndefined();
+    expect((await authority.file(existing, 'write', true)).allowed).toBe(false);
+    await authority.install(policy());
+    expect(await authority.exportRoot(existing)).toBeUndefined();
+  });
+
   it('enforces canonical roots and exact overwrite paths', async () => {
     const authority = new AuthorityManager();
     expect(await authority.install(policy())).toEqual({ installed: true });

@@ -45,7 +45,7 @@ The command uses `formal-package-workflow.mjs --level=3`, not `release:windows`.
 
 Packaging occurs once. Before the first post-package stage the workflow exclusively publishes `package-subject.json` and `package-content.json`. The latter inventories the entire app tree, including modes, directories, symlink targets, every runtime/resource file and SoundFont/license bytes, bound to the selected scope and package subject. It must remain unchanged through testing and cleanup. The independently reproduced bank bytes must also equal `build/soundfonts/manifest.json` source pins.
 
-For the separate [public RC3 scope](../RC3.md), `verify:source` runs static checks. The last witnessed stage runs platform Vitest after archive verification. Standalone renderer tests are optional on both platforms. The packaged Electron smoke check remains required. The archive verifier checks the Windows updater against the declared dependency inventory and the launcher against its independently reproduced pin. Internal RC2 preserves its original stages.
+For the separate [public RC4 scope](../RC4.md), `verify:source` runs static checks. The last witnessed stage runs platform Vitest after archive verification. Standalone renderer tests are optional on both platforms. The packaged Electron smoke check remains required. The archive verifier checks the Windows updater against the declared dependency inventory and the launcher against its independently reproduced pin. Internal RC2 preserves its original stages.
 
 The artifact stage consumes this frozen app through Forge `api.make({skipPackage:true})`; it verifies package and complete content both before and after making. It refuses an existing make directory. There is exactly one artifact per mandatory kind:
 

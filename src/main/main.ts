@@ -1,5 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, session, type IpcMainInvokeEvent } from 'electron';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync, statSync } from 'node:fs';
 import { runCli } from './cli';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,6 +22,7 @@ import { bootstrapMcpBridgeEntry, buildMcpBridgeLaunch } from './mcp-bridge-entr
 import { runMcpStdioBridge } from './mcp-stdio-bridge';
 import { nativeDialogDestination, nativeDialogDirectory as resolveNativeDialogDirectory } from './native-dialog-paths';
 import { atomicWriteFile, unpackProjectPack } from './persistence';
+import { outputDirectory, projectProfile } from './project-output';
 import { profileIdForPath } from './profile-identity';
 import { nativeExecutableName } from './platform';
 import { AIMUSE_PROTOCOL_SCHEME } from './protocol-config';
@@ -45,7 +46,19 @@ const headless = startupRequest.command === 'headless';
 const connectionFile = valueFlag('--write-mcp-connection');
 const authorityPolicyPath = valueFlag('--authority-policy');
 const trustedFolders = applicationArguments.filter((argument) => argument.startsWith('--trust-folder=')).map((argument) => argument.slice('--trust-folder='.length));
-const explicitUserData = valueFlag('--user-data-dir');
+function ownerFlag(name: string) {
+  if (cliMode || bridgeMode) return;
+  const supplied = applicationArguments.filter(arg => arg === name || arg.startsWith(name + '='));
+  if (!supplied.length) return;
+  const value = valueFlag(name) ?? applicationArguments[applicationArguments.indexOf(name) + 1];
+  if (supplied.length !== 1 || !value || value.startsWith('--')) throw new Error('Specify one directory for ' + name);
+  return value;
+}
+const requestedRoot = ownerFlag('--project');
+const projectRoot = requestedRoot && realpathSync(requestedRoot);
+const requestedOutput = ownerFlag('--trust-output-folder');
+if (projectRoot && (!statSync(projectRoot).isDirectory() || valueFlag('--user-data-dir'))) throw new Error('Choose one project directory or user data profile.');
+const explicitUserData = projectRoot ? projectProfile(projectRoot) : valueFlag('--user-data-dir');
 if (!bridgeMode) {
   installEarlyBackgroundPresentation(shouldStartInBackground(startupRequest), app);
   if (cliMode) {
@@ -368,7 +381,8 @@ async function initialize(): Promise<void> {
   const root = app.getAppPath();
   runtime = new EngineRuntime({
     userDataPath: app.getPath('userData'),
-    liveCli: true, disableMcp,
+    liveCli: true, disableMcp, projectRoot, hasLaunchPolicy: Boolean(authorityPolicyPath),
+    outputFolder: requestedOutput ? outputDirectory(requestedOutput, projectRoot) : undefined,
     profileId: profileIdForPath(app.getPath('userData')),
     appVersion: app.getVersion(),
     nativeAudioBinary: app.isPackaged
