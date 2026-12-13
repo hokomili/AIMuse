@@ -37,13 +37,17 @@ describe('persistent editor presentation lifecycle', () => {
   it('installs prohibited macOS background policy before readiness without relying on Dock hiding', () => {
     const events: string[] = [];
     const app = {
+      commandLine: { removeSwitch: (name: string) => { events.push('remove-' + name); } },
       disableHardwareAcceleration: () => { events.push('hardware-disabled'); },
       setActivationPolicy: (policy: string) => { events.push(`policy-${policy}`); },
     } as Parameters<typeof installEarlyBackgroundPresentation>[1];
 
     installEarlyBackgroundPresentation(true, app, 'darwin');
-    expect(events).toEqual(['hardware-disabled', 'policy-prohibited']);
+    expect(events).toEqual(['remove-headless', 'policy-prohibited']);
 
+    events.length = 0;
+    installEarlyBackgroundPresentation(true, app, 'win32');
+    expect(events).toEqual(['hardware-disabled']);
     events.length = 0;
     installEarlyBackgroundPresentation(false, app, 'darwin');
     expect(events).toEqual([]);

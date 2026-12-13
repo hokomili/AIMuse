@@ -2,6 +2,9 @@
 
 ## 0.1.0-rc.4
 
+- Read piped CLI requests in Windows desktop builds for both `stream` and `--stdin`.
+- Handle Windows install and removal events without opening the studio.
+- Keep the Mac editor visible when attaching to a background engine.
 - Allow policy-based launchers to enable export replacement within an existing policy write root while retaining read restrictions and runtime limits.
 - Give each project a dedicated [export folder](docs/CLI.md#project-exports) on Mac and Windows. Re-export with explicit overwrite intent in standalone or live sessions. Keep native projects and other destinations separately protected.
 

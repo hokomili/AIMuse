@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, session, type IpcMainInvokeEvent } from 'electron';
 import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { installerAction, handleInstallerEvent } from './windows-install';
 import { runCli } from './cli';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -35,10 +36,11 @@ declare const MAIN_WINDOW_VITE_NAME: string;
 let mainWindowRecovery: EditorRecoveryHandle | undefined;
 let mainWindow: BrowserWindow | undefined; let runtime: EngineRuntime; let shutdownComplete = false; let shutdownPending = false; let ready: Promise<void> | undefined;
 const applicationArguments = process.argv.slice(app.isPackaged ? 1 : 2);
+const maintenance = app.isPackaged && process.platform === 'win32' ? installerAction(applicationArguments[0]) : undefined;
 const cliMode = applicationArguments[0] === '--cli';
 const disableMcp = cliMode || !shouldStartMcp(applicationArguments);
 const valueFlag = (name: string): string | undefined => applicationArguments.find((argument) => argument.startsWith(`${name}=`))?.slice(name.length + 1);
-const bridgeBootstrap = cliMode ? { requested: false, entry: undefined, failed: false } : bootstrapMcpBridgeEntry(applicationArguments, app);
+const bridgeBootstrap = cliMode || maintenance ? { requested: false, entry: undefined, failed: false } : bootstrapMcpBridgeEntry(applicationArguments, app);
 const bridgeEntry = bridgeBootstrap.entry;
 const bridgeMode = bridgeBootstrap.requested;
 const startupRequest = parseStartupRequest(cliMode ? ['--headless'] : applicationArguments);
@@ -47,7 +49,7 @@ const connectionFile = valueFlag('--write-mcp-connection');
 const authorityPolicyPath = valueFlag('--authority-policy');
 const trustedFolders = applicationArguments.filter((argument) => argument.startsWith('--trust-folder=')).map((argument) => argument.slice('--trust-folder='.length));
 function ownerFlag(name: string) {
-  if (cliMode || bridgeMode) return;
+  if (maintenance || cliMode || bridgeMode) return;
   const supplied = applicationArguments.filter(arg => arg === name || arg.startsWith(name + '='));
   if (!supplied.length) return;
   const value = valueFlag(name) ?? applicationArguments[applicationArguments.indexOf(name) + 1];
@@ -59,7 +61,7 @@ const projectRoot = requestedRoot && realpathSync(requestedRoot);
 const requestedOutput = ownerFlag('--trust-output-folder');
 if (projectRoot && (!statSync(projectRoot).isDirectory() || valueFlag('--user-data-dir'))) throw new Error('Choose one project directory or user data profile.');
 const explicitUserData = projectRoot ? projectProfile(projectRoot) : valueFlag('--user-data-dir');
-if (!bridgeMode) {
+if (!bridgeMode && !maintenance) {
   installEarlyBackgroundPresentation(shouldStartInBackground(startupRequest), app);
   if (cliMode) {
     app.disableHardwareAcceleration();
@@ -68,8 +70,8 @@ if (!bridgeMode) {
     app.setPath('userData', cliData);
   } else if (explicitUserData) { const path = resolve(explicitUserData); app.setPath('userData', path); app.setName(`AIMuse-${profileIdForPath(path).slice(0, 12).toLowerCase()}`); }
 }
-const hasLock = cliMode || bridgeMode || app.requestSingleInstanceLock({ command: startupRequest.command, ...(startupRequest.instanceId ? { instanceId: startupRequest.instanceId } : {}), ...(startupRequest.profileId ? { profileId: startupRequest.profileId } : {}), ...(startupRequest.showRequestId ? { showRequestId: startupRequest.showRequestId } : {}) });
-if (!bridgeMode && !cliMode) protocol.registerSchemesAsPrivileged([AIMUSE_PROTOCOL_SCHEME]);
+const hasLock = maintenance !== undefined || cliMode || bridgeMode || app.requestSingleInstanceLock({ command: startupRequest.command, ...(startupRequest.instanceId ? { instanceId: startupRequest.instanceId } : {}), ...(startupRequest.profileId ? { profileId: startupRequest.profileId } : {}), ...(startupRequest.showRequestId ? { showRequestId: startupRequest.showRequestId } : {}) });
+if (!maintenance && !bridgeMode && !cliMode) protocol.registerSchemesAsPrivileged([AIMUSE_PROTOCOL_SCHEME]);
 function canAttachEditor(): boolean { return !shutdownPending && !shutdownComplete && shouldInitializePrimary(startupRequest); }
 const editorPresentation = new EditorPresentationLifecycle({
   setActivationPolicy: (policy) => { app.setActivationPolicy(policy); },
@@ -461,7 +463,9 @@ async function initialize(): Promise<void> {
   if (!headless) await createWindow();
 }
 
-if (cliMode) {
+if (maintenance) {
+  app.exit(handleInstallerEvent(maintenance));
+} else if (cliMode) {
   // No single-instance forwarding, editor, network listener or bridge in command mode.
   const nativeDirectory = app.isPackaged ? join(process.resourcesPath, 'native')
     : join(app.getAppPath(), 'native', process.platform === 'win32' ? 'build' : `build-${process.platform}-${process.arch}`);

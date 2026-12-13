@@ -1,6 +1,7 @@
 export type MacActivationPolicy = 'regular' | 'accessory' | 'prohibited';
 
 export interface EarlyBackgroundPresentationApp {
+  commandLine?: { removeSwitch(name: string): void };
   disableHardwareAcceleration(): void;
   setActivationPolicy(policy: MacActivationPolicy): void;
 }
@@ -26,8 +27,14 @@ export function installEarlyBackgroundPresentation(
   platform: NodeJS.Platform = process.platform,
 ): void {
   if (!backgroundOnly) return;
-  app.disableHardwareAcceleration();
-  if (platform === 'darwin') app.setActivationPolicy('prohibited');
+  if (platform === 'darwin') {
+    // AIMuse's --headless means no initial window. The same process can
+    // later host a visible editor, so keep its compositor available.
+    app.commandLine?.removeSwitch('headless');
+    app.setActivationPolicy('prohibited');
+  } else {
+    app.disableHardwareAcceleration();
+  }
 }
 
 /**

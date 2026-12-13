@@ -1,3 +1,4 @@
+import { standardInput } from './stdio-input';
 import { open } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { outputDirectory, projectOutput } from './project-output';
@@ -80,7 +81,7 @@ async function readPayload(file: string): Promise<unknown> {
   try {
     const chunks: Buffer[] = [];
     let bytes = 0;
-    for await (const chunk of source?.createReadStream({ autoClose: false }) ?? process.stdin) {
+    for await (const chunk of source?.createReadStream({ autoClose: false }) ?? standardInput()) {
       bytes += chunk.length;
       if (bytes > MAX_INPUT) throw new Error('Input exceeds 4 MiB.');
       chunks.push(chunk);

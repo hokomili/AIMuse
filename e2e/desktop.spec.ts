@@ -1,6 +1,6 @@
 import { version as applicationVersion } from '../package.json';
 import { chromium, expect, test, type Browser, type Page } from '@playwright/test';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -104,6 +104,15 @@ test.describe('packaged cross-surface smoke', () => {
   test('uses one canonical project across the packaged editor and authenticated MCP engine', async ({ browserName }, testInfo) => {
     void browserName;
     const userData = join(testRoot, 'user-data'); const connectionPath = join(testRoot, 'private-mcp.json');
+    // Source tests use Node's stdin. Only Windows Electron substitutes an empty stream.
+    if (process.platform === 'win32') {
+      const profile = join(testRoot, 'cli');
+      const result = spawnSync(executable, ['--cli', '--profile', profile, '--standalone', 'stream'], {
+        input: '{"id":1,"command":"status"}\n', encoding: 'utf8', windowsHide: true, timeout: 15_000,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ id: 1, ok: true, data: { live: false, engine: { running: true } } });
+    }
     const cdpPort = await reserveLoopbackPort();
     applicationProcess = spawn(executable, [`--remote-debugging-address=127.0.0.1`, `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${userData}`, `--write-mcp-connection=${connectionPath}`], { stdio: 'ignore', windowsHide: true });
     const connection = await waitForConnectionFile(connectionPath);

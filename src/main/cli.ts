@@ -1,3 +1,4 @@
+import { standardInput } from './stdio-input';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -296,12 +297,13 @@ async function stream(session: Pick<CliSession, 'execute'>) {
   };
   // Interrupted input must never execute a partial final edit.
   let interrupted = false;
-  function stopReading() { interrupted = true; process.stdin.push(null); }
+  const input = standardInput();
+  function stopReading() { interrupted = true; input.push(null); }
   process.once('SIGINT', stopReading);
   process.once('SIGTERM', stopReading);
   try {
-    process.stdin.setEncoding('utf8');
-    for await (const chunk of process.stdin) {
+    input.setEncoding('utf8');
+    for await (const chunk of input) {
       const parts = String(chunk).split('\n');
       for (const [index, part] of parts.entries()) {
         if (interrupted) return 130;

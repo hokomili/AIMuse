@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs';
+import { standardInput } from './stdio-input';
 import type { Readable, Writable } from 'node:stream';
 import process from 'node:process';
 import {
@@ -127,11 +127,7 @@ export class McpStdioBridge {
   readonly finished: Promise<void>;
 
   constructor(private readonly options: McpStdioBridgeOptions) {
-    // Electron replaces process.stdin with an immediate-EOF stream on Windows.
-    // Read the inherited descriptor directly so the packaged bridge retains stdio.
-    this.input = options.input ?? (process.platform === 'win32' && process.versions.electron
-      ? createReadStream('', { fd: 0, autoClose: false })
-      : process.stdin);
+    this.input = options.input ?? standardInput();
     this.output = options.output ?? process.stdout;
     this.fetchImplementation = options.fetchImplementation ?? globalThis.fetch;
     this.processAlive = options.processAlive ?? defaultProcessAlive;
