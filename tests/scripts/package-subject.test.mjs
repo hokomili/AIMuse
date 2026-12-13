@@ -8,7 +8,7 @@ import {
   captureSourceInputs,
   resolveSubjectManifestPath,
 } from '../../scripts/package-subject.mjs';
-import { createPackage, uncache } from '@electron/asar';
+import { createPackage, extractFile, uncache } from '@electron/asar';
 import { inspectRuntimeArchive, verifyPackageSubject } from '../../scripts/package-subject-verifier.mjs';
 import { protectFixtureDirectory } from './protected-fixture.mjs';
 
@@ -21,21 +21,24 @@ afterEach(async () => {
 it('reads the nested main and preload scripts in a real platform ASAR', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aimuse-archive-'));
   roots.push(root);
-  const app = join(root, 'app');
-  const build = join(app, '.vite', 'build');
-  await mkdir(build, { recursive: true });
   const tools = [
     'aimuse_help', 'export_manage', 'history_manage', 'job_manage', 'media_manage', 'plugin_manage',
     'project_apply', 'project_manage', 'project_observe', 'session_manage', 'trace_replay', 'transport_manage',
   ];
-  await writeFile(join(build, 'main-fixture.js'), tools.map(tool => 'registerTool("' + tool + '")').join('\n'));
-  await writeFile(join(build, 'main.js'), '// fixture entry point');
-  await writeFile(join(build, 'playback-render-worker.js'), '// fixture');
   for (const unsafe of [false, true]) {
+    // Isolate both input trees so the two archives never share a rewritten preload.
+    const app = join(root, unsafe ? 'unsafe' : 'safe');
+    const build = join(app, '.vite', 'build');
+    await mkdir(build, { recursive: true });
+    await writeFile(join(build, 'main-fixture.js'), tools.map(tool => 'registerTool("' + tool + '")').join('\n'));
+    await writeFile(join(build, 'main.js'), '// fixture entry point');
+    await writeFile(join(build, 'playback-render-worker.js'), '// fixture');
     const archive = join(root, unsafe ? 'unsafe.asar' : 'app.asar');
-    await writeFile(join(build, 'preload.js'), unsafe ? 'mcp:connection' : '// fixture');
+    const preload = unsafe ? 'mcp:connection' : '// fixture';
+    await writeFile(join(build, 'preload.js'), preload);
     await createPackage(app, archive);
     try {
+      expect(extractFile(archive, join('.vite', 'build', 'preload.js')).toString('utf8')).toBe(preload);
       if (unsafe) expect(() => inspectRuntimeArchive(archive)).toThrow(/prohibited MCP authority/);
       else expect(() => inspectRuntimeArchive(archive)).not.toThrow();
     } finally { uncache(archive); }
