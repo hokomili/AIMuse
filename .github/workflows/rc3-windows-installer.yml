@@ -49,12 +49,21 @@ jobs:
             Write-Host "$([IO.Path]::GetFileName($file)) is unsigned as disclosed for this prerelease"
           }
           Check-Unsigned $setup
+          function Show-InstallerState([string]$stage) {
+            $appRunning = @(Get-Process -Name AIMuse -ErrorAction SilentlyContinue | Where-Object { $_.Path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })
+            Write-Host "$stage app processes $($appRunning.Count)"
+            foreach ($p in $appRunning) {
+              $argsText = (Get-CimInstance Win32_Process -Filter "ProcessId = $($p.Id)").CommandLine
+              Write-Host "App PID $($p.Id) hook $($argsText -match '--squirrel-')"
+            }
+          }
           $install = Start-Process -FilePath $setup -ArgumentList '--silent' -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Setup exit $($install.ExitCode)" }
           $updater = Join-Path $root 'Update.exe'
           $app = Join-Path $root 'app-0.1.0-rc3'
           $exe = Join-Path $app 'AIMuse.exe'
           if (!(Test-Path $updater -PathType Leaf)) { throw 'Missing updater' }
+          Show-InstallerState 'After install'
           try {
             $reg = Get-ItemProperty -LiteralPath $key
             Write-Host "Registered $($reg.DisplayName) $($reg.DisplayVersion)"
@@ -88,8 +97,23 @@ jobs:
             if (!$reply.ok -or $reply.data.live -or !$reply.data.engine.running) { throw 'Installed CLI status failed' }
             Write-Host 'Installed executable launched a standalone engine and exited cleanly'
           } finally {
-            $remove = Start-Process -FilePath $updater -ArgumentList '--uninstall','--silent' -PassThru -Wait
+            Show-InstallerState 'Before removal'
+            if ($reg.UninstallString -notmatch 'Update\.exe"?\s+--uninstall') { throw 'Unexpected uninstall command' }
+            $remove = Start-Process -FilePath $updater -ArgumentList '--uninstall','-s' -PassThru -Wait
             if ($remove.ExitCode -ne 0) { throw "Uninstaller exit $($remove.ExitCode)" }
-            if ((Test-Path $exe) -or (Test-Path $key)) { throw 'Uninstall left installed app or registration' }
+            $deadline = [DateTime]::UtcNow.AddSeconds(25)
+            while (((Test-Path $exe) -or (Test-Path $key)) -and [DateTime]::UtcNow -lt $deadline) {
+              Start-Sleep -Milliseconds 500
+            }
+            Show-InstallerState 'After removal'
+            Write-Host "Executable present $(Test-Path $exe), registration present $(Test-Path $key), removal marker $(Test-Path (Join-Path $root '.dead'))"
+            if ((Test-Path $exe) -or (Test-Path $key)) {
+              foreach ($log in @("$env:LOCALAPPDATA\SquirrelTemp\SquirrelSetup.log","$root\SquirrelSetup.log","$env:TEMP\SquirrelSetup.log")) {
+                if (Test-Path $log) {
+                  Get-Content -Tail 100 -LiteralPath $log | Where-Object { $_ -match 'delete|exception|denied|uninstall' } | Select-Object -Last 8 | ForEach-Object { Write-Host ($_ -replace [regex]::Escape($env:USERPROFILE),'<profile>') }
+                }
+              }
+              throw 'Uninstall left installed app or registration'
+            }
             Write-Host 'Uninstall removed application and registration'
           }
