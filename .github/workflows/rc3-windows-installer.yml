@@ -5,7 +5,9 @@ on:
     paths: [.github/workflows/rc3-windows-installer.yml]
 
 permissions:
-  contents: read
+  # GitHub requires push access to read unpublished release assets.
+  # Only the download step receives this temporary token. No checkout or third-party actions.
+  contents: write
 
 jobs:
   installer:
