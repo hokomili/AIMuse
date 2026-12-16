@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inventoryContentTree } from './release-content-inventory.mjs';
 import { verifyPackageSubject } from './package-subject-verifier.mjs';
-import { assertScopeSelection, selectionDigest } from './release-scope.mjs';
+import { HOTFIX_SCOPE, assertScopeSelection, selectionDigest } from './release-scope.mjs';
 import { artifactKind, collectLicenseObservations, enumerateArtifactFiles, verifyFrozenPackageContent, verifyReleaseArtifacts } from './release-artifact-verifier.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex').toUpperCase();
@@ -30,7 +30,11 @@ export async function archiveApi() {
 }
 export async function makeFrozenPackage(inputs) {
   const api = await archiveApi();
-  return api.make({ dir: inputs.paths.workspace, platform: inputs.scopeSelection.platform, arch: inputs.scopeSelection.architecture, outDir: inputs.paths.forgeOutDirectory, skipPackage: true, interactive: false });
+  return api.make({
+    dir: inputs.paths.workspace, platform: inputs.scopeSelection.platform, arch: inputs.scopeSelection.architecture,
+    outDir: inputs.paths.forgeOutDirectory, skipPackage: true, interactive: false,
+    ...(inputs.scopeSelection.id === HOTFIX_SCOPE ? { overrideTargets: ['zip'] } : {}),
+  });
 }
 export async function createReleaseArtifacts({ inputs, contract, subject, packageContentReference, make = makeFrozenPackage, verifyPackage = verifyPackageSubject, publishArtifact = publish }) {
   assertScopeSelection(inputs, contract);

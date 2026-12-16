@@ -1,7 +1,7 @@
 {
   "name": "aimuse",
   "productName": "AIMuse",
-  "version": "0.1.0-rc.4",
+  "version": "0.1.0-rc.5",
   "description": "Agent-native music, DAW, and sound-design studio",
   "license": "MIT",
   "author": "AIMuse contributors",
@@ -33,6 +33,7 @@
     "release:follow-up": "node scripts/release-follow-up.mjs",
     "test": "node scripts/test-impact.mjs",
     "test:plan": "node scripts/test-impact.mjs --plan --verify",
+    "test:rc5": "vitest run tests/scripts/prerelease-scope.test.mjs tests/scripts/release-artifacts.test.mjs",
     "test:unit:all": "vitest run",
     "test:ui": "node scripts/test-impact.mjs --ui",
     "test:watch": "vitest --standalone",
@@ -97,7 +98,7 @@
     "zustand": "5.0.14"
   },
   "devDependencies": {
-    "@aimuse/core": "0.1.0-rc.4",
+    "@aimuse/core": "0.1.0-rc.5",
     "@electron-forge/cli": "7.11.2",
     "@electron-forge/maker-squirrel": "7.11.2",
     "@electron-forge/maker-zip": "7.11.2",
@@ -119,7 +120,7 @@
     "globals": "17.3.0",
     "typescript": "5.9.3",
     "typescript-eslint": "8.57.1",
-    "vite": "7.3.7",
+    "vite": "7.3.8",
     "vitest": "4.1.12"
   },
   "overrides": {

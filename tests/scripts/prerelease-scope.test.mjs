@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { windowsSdkRoots } from '../../scripts/release-content-inventory.mjs';
 import { executableSuffixes, windowsEnvironment } from '../../scripts/release-inputs.mjs';
 import { describe, expect, it } from 'vitest';
-import { assertScopeSelection, createScopeSelection, distributionEnvironment, INTERNAL_RC_CASES, INTERNAL_RC_SCOPE, PRERELEASE_SCOPE, releaseStages } from '../../scripts/release-scope.mjs';
+import { assertScopeSelection, createScopeSelection, distributionEnvironment, HOTFIX_SCOPE, INTERNAL_RC_CASES, INTERNAL_RC_SCOPE, PRERELEASE_SCOPE, releaseStages } from '../../scripts/release-scope.mjs';
 
 const contract = JSON.parse(readFileSync('scripts/formal-release-contract.json', 'utf8'));
 const mac = { platform: 'darwin', architecture: 'arm64', scope: PRERELEASE_SCOPE };
@@ -11,9 +11,26 @@ const windows = { platform: 'win32', architecture: 'x64', scope: PRERELEASE_SCOP
 const distribution = { identity: 'Developer ID Application: Fixture (ABCDE12345)', profile: 'fixture', keychain: '/keys/login.keychain-db' };
 const unsigned = { mode: 'unsigned-with-checksums' };
 
+it('scopes the CLI fix to verified ZIPs and focused checks on both platforms', () => {
+  expect(contract.hotfix.version).toBe(JSON.parse(readFileSync('package.json', 'utf8')).version);
+  const scope = HOTFIX_SCOPE;
+  const plan = releaseStages(contract, 3, scope);
+  expect(plan.slice(0, -1)).toEqual(releaseStages(contract, 3, PRERELEASE_SCOPE)
+    .slice(0, -1).filter(stage => stage.id !== 'scoped-performance-automation'));
+  expect(plan.at(-1).command.name).toBe('test:rc5');
+  expect(() => createScopeSelection({ ...windows, scope }, contract)).toThrow(/consent/u);
+  const portable = createScopeSelection({ ...windows, scope, distribution: unsigned }, contract);
+  expect(portable.requiredArtifactKinds).toEqual(['zip']);
+  expect(portable.requiredCaseIds).toContain('RC5-packaged-cli');
+  expect(portable.requiredCaseIds).not.toContain('RC-F-03');
+  const signed = createScopeSelection({ ...mac, scope, distribution }, contract);
+  expect(distributionEnvironment({ scopeSelection: signed }, 'verify-package-after-freeze'))
+    .toMatchObject({ AIMUSE_REQUIRE_MACOS_SIGNED: '1', AIMUSE_REQUIRE_MACOS_NOTARIZED: '1' });
+});
+
 describe('joint RC4 prerelease', () => {
   it('requires Vitest after archive checks and keeps standalone browser regression outside the release', () => {
-    expect(contract.prerelease.version).toBe(JSON.parse(readFileSync('package.json', 'utf8')).version);
+    expect(contract.prerelease.version).toBe('0.1.0-rc.4');
     expect(() => createScopeSelection({ ...windows, scope: 'public-prerelease-rc3', distribution: unsigned }, contract)).toThrow();
     const unchanged = releaseStages(contract, 3, INTERNAL_RC_SCOPE);
     const stages = releaseStages(contract, 3, PRERELEASE_SCOPE);

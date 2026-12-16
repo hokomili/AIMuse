@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-rc.5
+
+- Update the Vite development dependency to 7.3.8 for [GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7).
+- Distribute Windows x64 as an unsigned portable ZIP only. Check the SHA-256 before extraction. The Mac ZIP remains signed and notarized.
+
+- End a CLI command cleanly when its reader closes standard output early, as `aimuse tools | Select-Object -First 1` can on Windows. The CLI sends nothing more, runs no later stream request, writes one line to stderr and exits with code 141. Before, the write raised an uncaught EPIPE, which the desktop build showed as an error dialog.
+
 ## 0.1.0-rc.4
 
 - Read piped CLI requests in Windows desktop builds for both `stream` and `--stdin`.

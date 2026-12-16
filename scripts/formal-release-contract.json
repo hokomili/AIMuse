@@ -502,6 +502,16 @@
     "globalRcPassFromSinglePlatform": false,
     "fullV1AndPublicDistribution": false
   },
+  "hotfix": {
+    "id": "public-prerelease-rc5",
+    "version": "0.1.0-rc.5",
+    "unitScript": "test:rc5",
+    "baseline": "3ad77bfa4f60cdb60759ece408a006167f919d38",
+    "platformEvidence": {
+      "darwin-arm64": "1EC85EF72E4CC388F6A982C09F388BD790F454AB4EDC463266FEA42139D2362D",
+      "win32-x64": "3DBFE7C16FB22968514C4CAAF0662B71AEC378F5B67ABADC646BE525E0D854ED"
+    }
+  },
   "prerelease": {
     "id": "public-prerelease-rc4",
     "sourceScript": "verify:source",

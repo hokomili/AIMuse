@@ -7,7 +7,7 @@ import process from 'node:process';
 import { verifyPackageSubject } from './package-subject-verifier.mjs';
 import { inventoryContentTree, resolveReleaseContentTrees } from './release-content-inventory.mjs';
 import { inspectProtectedDirectory, inspectProtectedRunRoot } from './release-protected-root-verifier.mjs';
-import { PRERELEASE_SCOPE, distributionEnvironment, assertScopeSelection, contractFields, releaseSchemaVersion, releaseStages } from './release-scope.mjs';
+import { HOTFIX_SCOPE, isPublicScope, verifyHotfixDelta, distributionEnvironment, assertScopeSelection, contractFields, releaseSchemaVersion, releaseStages } from './release-scope.mjs';
 import { verifyFrozenPackageContent, verifyReleaseArtifacts } from './release-artifact-verifier.mjs';
 
 const DECLARED_INPUT_FIELDS = ['schemaVersion', 'kind', 'createdAt', 'acceptanceVerdict', 'level', 'protectedRunRoot', 'protectedExecutionTemp', 'sourceInputs', 'paths', 'contract', 'controls', 'toolchain', 'executionEnvironment'];
@@ -376,8 +376,8 @@ export async function verifyReleaseEvidence({
   const requiredExternalTools = [
     ...(contract.declaredTooling?.requiredExternalToolRoles ?? []),
     ...(process.platform === 'darwin' ? contract.declaredTooling?.darwinExternalToolRoles ?? [] : []),
-    ...(inputs.scopeSelection?.id === PRERELEASE_SCOPE && process.platform === 'win32' ? ['msbuild', 'resourceCompiler'] : []),
-    ...(inputs.scopeSelection?.id === PRERELEASE_SCOPE && process.platform === 'darwin' ? ['spctl', 'notarytool', 'stapler'] : []),
+    ...(isPublicScope(inputs.scopeSelection?.id) && process.platform === 'win32' ? ['msbuild', 'resourceCompiler'] : []),
+    ...(isPublicScope(inputs.scopeSelection?.id) && process.platform === 'darwin' ? ['spctl', 'notarytool', 'stapler'] : []),
     ...(inputs.level === 3 ? contract.declaredTooling?.internalRcExternalToolRoles?.[process.platform] ?? [] : []),
   ];
   const allowedExternalTools = [...requiredExternalTools, ...(contract.declaredTooling?.optionalExternalToolRoles ?? [])];
@@ -498,14 +498,17 @@ export async function verifyReleaseEvidence({
     ...(process.platform === 'darwin' ? ['macosBundleContract', 'repoOwnedIcon', 'deepStrictSignature'] : []),
   ];
   for (const assertion of requiredPackageAssertions) if (packageResult.assertions?.[assertion] !== true) throw new Error(`Independent package assertion was not earned: ${assertion}`);
+  if (inputs.scopeSelection?.id === HOTFIX_SCOPE) {
+    verifyHotfixDelta({ workspace: inputs.paths.workspace, gitPath: inputs.toolchain.externalTools.git.canonicalPath, environment: inputs.executionEnvironment, contract });
+  }
   if (packageResult.manifest.subject.identitySha256 !== observations.packageSubject?.identitySha256 || stableStringify(packageResult.manifest.inputs) !== stableStringify(inputs.sourceInputs)) throw new Error('Package subject does not bind the caller-declared clean source identity.');
   let packageContent;
   let releaseArtifacts;
   if (inputs.level === 3) {
-    if (inputs.scopeSelection.id === PRERELEASE_SCOPE && inputs.scopeSelection.platform === 'darwin') {
+    if (isPublicScope(inputs.scopeSelection.id) && inputs.scopeSelection.platform === 'darwin') {
       const signature = packageResult.manifest.subject.signature;
       const team = inputs.scopeSelection.distribution.identity.slice(-11, -1);
-      if (signature.kind !== 'identity' || signature.valid !== true || signature.teamIdentifier !== team) throw new Error('RC4 Mac package signer mismatch.');
+      if (signature.kind !== 'identity' || signature.valid !== true || signature.teamIdentifier !== team) throw new Error('Prerelease Mac package signer mismatch.');
     }
     const subject = { manifest: packageResult.manifest, sha256: subjectBinding.sha256 };
     packageContent = await (dependencies.verifyFrozenPackageContent ?? verifyFrozenPackageContent)({ inputs, contract, subject, reference: observations.packageContent });
@@ -552,7 +555,7 @@ export async function verifyReleaseEvidence({
       'reproduced-native-dependency-byte-inventory',
       'independent-package-byte-and-semantic-verification',
       'historical-candidate-material-excluded',
-      ...(inputs.level === 3 ? [inputs.scopeSelection?.id === PRERELEASE_SCOPE ? 'fixed-prerelease-platform-cases' : 'fixed-internal-rc-platform-cases', 'complete-frozen-package-content-and-source-pinned-bank', 'separately-checksummed-platform-release-artifacts-and-archive-payloads', 'reproduced-lockfile-license-observations'] : []),
+      ...(inputs.level === 3 ? [isPublicScope(inputs.scopeSelection?.id) ? 'fixed-prerelease-platform-cases' : 'fixed-internal-rc-platform-cases', 'complete-frozen-package-content-and-source-pinned-bank', 'separately-checksummed-platform-release-artifacts-and-archive-payloads', 'reproduced-lockfile-license-observations'] : []),
     ],
     limitations: [
       'Standalone browser regression is outside this gate. No browser-suite pass is claimed.',
@@ -560,8 +563,8 @@ export async function verifyReleaseEvidence({
       `AUTOMATED_GATES_PASS is not a Level ${inputs.level} or internal RC acceptance.`,
       'A full level result requires the certified test cases through isolated MCP, native Computer Use, both cross-surface directions, cleanup, and final package re-verification.',
       'An ad-hoc signature does not earn Developer ID, Gatekeeper, notarization, stapling, updater, or distribution claims.',
-      ...(inputs.level === 3 ? [`This declaration covers only ${inputs.scopeSelection.platformKey}; the other mandatory RC platform remains unearned.`, inputs.scopeSelection.id === PRERELEASE_SCOPE
-        ? 'RC4 also requires both platforms, user sign-off and disclosure of unsigned Windows downloads.'
+      ...(inputs.level === 3 ? [`This declaration covers only ${inputs.scopeSelection.platformKey}; the other mandatory RC platform remains unearned.`, isPublicScope(inputs.scopeSelection.id)
+        ? 'Public release also requires both platforms, user sign-off and disclosure of unsigned Windows downloads.'
         : 'Scoped internal-agent RC evidence does not certify full stable-v1 or public distribution.'] : []),
     ],
   };

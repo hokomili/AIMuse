@@ -1,4 +1,4 @@
-import { assertScopeSelection, PRERELEASE_SCOPE, contractFields, releaseSchemaVersion, releaseStages } from './release-scope.mjs';
+import { assertScopeSelection, isPublicScope, contractFields, releaseSchemaVersion, releaseStages } from './release-scope.mjs';
 import { archiveApi, freezePackageContent } from './release-artifacts.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -118,7 +118,7 @@ export async function runFormalPackageWorkflow({
   const declared = await loadDeclaredInputs({ workspace: root, environment });
   if (declared.manifest.level !== level) throw new Error(`Declared release inputs are for Level ${declared.manifest.level}, not Level ${level}.`);
   if (windowsPrerelease && (process.platform !== 'win32' || level !== 3 ||
-      declared.manifest.scopeSelection?.id !== PRERELEASE_SCOPE || declared.manifest.scopeSelection.platform !== 'win32')) {
+      !isPublicScope(declared.manifest.scopeSelection?.id) || declared.manifest.scopeSelection.platform !== 'win32')) {
     throw new Error('release:windows requires the declared public Windows prerelease on Windows.');
   }
   const contractPath = resolve(root, declared.manifest.contract?.path ?? '');

@@ -276,9 +276,39 @@ function resultReply(data: unknown): Reply {
   return { ok: !failed, data, ...(failed ? { error: String(value?.error ?? value?.code ?? value?.status ?? 'request_refused') } : {}) };
 }
 
-async function output(value: unknown) {
+// A reader can close stdout before a reply ends, as `aimuse tools | Select-Object -First 1` did on Windows. The write
+// then fails in its callback and again as the stream's 'error' event, which unhandled is an uncaught exception and,
+// in Electron, a main-process error dialog. No later reply can reach the reader, so the command sends nothing more.
+const CLOSED_OUTPUT_EXIT = 141;
+const READER_GONE = ['EPIPE', 'EOF', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END'];
+const standardOutput: { watched: boolean; closed: boolean; error?: Error } = { watched: false, closed: false };
+class OutputClosed extends Error {}
+
+function readerGone(error: unknown) {
+  if (READER_GONE.includes(String((error as NodeJS.ErrnoException | undefined)?.code))) standardOutput.closed = true;
+  return standardOutput.closed;
+}
+
+function watchStandardOutput() {
+  if (standardOutput.watched) return;
+  standardOutput.watched = true;
+  // Both stay attached until the process exits, since a failed write's 'error' event follows its callback. Any other
+  // stdout error fails the next reply. stderr is the last channel, so a failure there has nowhere to be reported.
+  process.stdout.on('error', error => { if (!readerGone(error)) standardOutput.error ??= error; });
+  process.stderr.on('error', () => undefined);
+}
+
+function note(text: string) {
+  return new Promise<void>(done => process.stderr.write(`AIMuse CLI: ${text}\n`, () => done()));
+}
+
+async function output(value: unknown, reply = 'the reply', after = '') {
+  const closed = () => new OutputClosed(`Standard output closed before ${reply} was delivered.${after}`);
+  if (standardOutput.closed) throw closed();
+  if (standardOutput.error) throw standardOutput.error;
   await new Promise<void>((done, fail) => process.stdout.write(
-    (typeof value === 'string' ? value : JSON.stringify(value)) + '\n', error => error ? fail(error) : done()));
+    (typeof value === 'string' ? value : JSON.stringify(value)) + '\n',
+    error => error ? fail(readerGone(error) ? closed() : error) : done()));
 }
 
 async function stream(session: Pick<CliSession, 'execute'>) {
@@ -286,6 +316,9 @@ async function stream(session: Pick<CliSession, 'execute'>) {
   let line = '';
   const respond = async () => {
     if (!line.trim()) return;
+    // A reply that cannot be delivered must not follow an edit: once stdout has failed, run no further request.
+    if (standardOutput.closed) throw new OutputClosed('Standard output closed before the next request. No later request ran.');
+    if (standardOutput.error) throw standardOutput.error;
     let request: Request | undefined;
     let result: Reply;
     try {
@@ -293,7 +326,8 @@ async function stream(session: Pick<CliSession, 'execute'>) {
       result = await session.execute(request);
     } catch (error) { result = failure(error); }
     failed ||= !result.ok;
-    await output({ id: request?.id, ...result });
+    const reply = request?.id === undefined ? 'the reply to a request without an id' : `the reply to request ${JSON.stringify(request.id)}`;
+    await output({ id: request?.id, ...result }, reply, ' No later request ran.');
   };
   // Interrupted input must never execute a partial final edit.
   let interrupted = false;
@@ -322,6 +356,7 @@ async function stream(session: Pick<CliSession, 'execute'>) {
 }
 
 export async function runCli(argv: string[], options: CliOptions): Promise<number> {
+  watchStandardOutput();
   try {
     if (argv.length === 1 && argv[0] === '--version') { await output(options.version); return 0; }
     const { launch, request } = await parseCli(argv);
@@ -389,5 +424,12 @@ export async function runCli(argv: string[], options: CliOptions): Promise<numbe
       try { await session.stop(); }
       finally { await lease.close(); await unlink(lock); }
     }
-  } catch (error) { await output(failure(error)); return 1; }
+  } catch (error) {
+    // The cleanup above has run. A lost reply is reported once on stderr, never retried on the broken pipe.
+    if (error instanceof OutputClosed) { await note(error.message); return CLOSED_OUTPUT_EXIT; }
+    // Any other failure stays visible: in the reply when stdout still works, otherwise on stderr.
+    const reply = failure(error);
+    try { await output(reply); } catch { await note(JSON.stringify(reply)); }
+    return 1;
+  }
 }

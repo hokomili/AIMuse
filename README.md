@@ -2,7 +2,7 @@
 
 AIMuse is a desktop music and sound design workstation. Work in the editor, compose and render from the [command line](docs/CLI.md), or share the current project with a live CLI or MCP client. The engine owns playback, rendering, files, history and human edit locks. External agents supply the musical ideas.
 
-`0.1.0-rc.4` targets Apple Silicon Macs and Windows 11 x64. Windows downloads for this prerelease will be unsigned. Verify the published SHA-256 checksums before installation. See the [prerelease notes](docs/RC4.md) for project compatibility, platform requirements and limitations.
+`0.1.0-rc.5` targets Apple silicon Macs and Windows 11 x64. Both downloads are ZIPs. The Windows portable build is unsigned and may show an unknown-publisher warning. Verify the published SHA-256 checksums before extraction. See the [prerelease notes](docs/RC5.md) for usage and compatibility.
 
 ## Start making music
 
@@ -11,7 +11,7 @@ AIMuse is a desktop music and sound design workstation. Work in the editor, comp
 - **For sound design** choose **New SFX project**. Try **Starters → Crystal pickup** to create an editable synth cue with WAV variations, or import a sound and set its range yourself.
 - **Agents use the [CLI](docs/CLI.md) by default.** Check `aimuse --where`, then use `aimuse --project "/path/to/project" stream` for project work or `aimuse --personal stream` for personal work. Substitute `tools` for `stream` to list commands. From source use Node 24 and `npm run -s cli -- --where`.
 - **For the user's open project** use `aimuse --personal --live stream`. Read `status` first and keep that stream for edits, undo and jobs. Inspect uncertain edits before retrying.
-- **For [MCP compatibility](docs/MCP.md)** use **Agents → Connect an external agent** when requested or required by a client. Existing RC1 consumer workflows stay on their locked build.
+- **For [MCP compatibility](docs/MCP.md)** use **Agents → Connect an external agent** when requested or required by a client. Keep earlier locks for rollback and historical work.
 
 ## Work on AIMuse
 
@@ -60,7 +60,7 @@ Use Node 24 and npm 11. Install with `npm ci` on a fresh checkout or after a loc
 
 A headless launch accepts direct CLI connections by default. Use `--with-mcp` when a client needs the bridge. A normal graphical launch supports both. The release harness explicitly requests MCP credentials where required.
 
-RC4 supports [project export folders](docs/CLI.md#project-exports). Run `aimuse --project . --where` to find the export directory. Use `--overwrite` to replace an export there.
+RC4 and RC5 support [project export folders](docs/CLI.md#project-exports). Run `aimuse --project . --where` to find the export directory. Use `--overwrite` to replace an export there.
 
 Autonomous bootstrap can additionally use repeatable `--trust-folder=C:\absolute\folder` flags and `--authority-policy=C:\absolute\policy.json`. Use **Agents → Connect an external agent** once to copy the selected client's static stdio launcher settings. Those settings contain no bearer or per-launch value and pass only the intended engine profile; they never supply Chromium `--user-data-dir`. The AIMuse entry derives a deterministic sibling, creates only its final directory, rejects link/reparse/case aliases through canonical path and filesystem identity checks, and revalidates it around `app.setPath`, so accepted state cannot share the GUI/headless profile; macOS bridge activation is prohibited before validation and an unsafe entry exits immediately. The bridge can wait for the app, privately discovers the current PID/instance-bound engine authority, recovers a failed notification stream on the next client message, and reconnects automatically after GUI or headless restarts. No client-config rewrite, settings visit, password, Keychain, DPAPI, libsecret, Electron `safeStorage`, or other persistent protected-secret backend participates. AIMuse never edits third-party client configuration. A fresh relocated arm64 development package passed a real stdio-client headless lifecycle with static configuration, simultaneous clients, long idle, death and graceful restarts, stale-use rejection, private-state checks, exact-package alias refusal and zero survivors. A later fresh package also passed native macOS presentation: `--headless` stays out of Dock/app-switcher presentation through ordinary reopen, an exact profile-bound show attaches one editor, close detaches back to background operation, reattach succeeds, and terminal quit leaves no job-owned app/helper/native process. Ordinary interactive launch still opens one foreground editor. Real playback/recording quality, changed-byte non-macOS packages and distribution acceptance remain open.
 

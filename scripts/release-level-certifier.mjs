@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import process from 'node:process';
 import { verifyReleaseEvidence } from './release-evidence-verifier.mjs';
 import { verifyPackageSubject } from './package-subject-verifier.mjs';
-import { PRERELEASE_SCOPE, assertScopeSelection, contractFields, releaseSchemaVersion, selectionDigest } from './release-scope.mjs';
+import { HOTFIX_SCOPE, isPublicScope, assertScopeSelection, contractFields, releaseSchemaVersion, selectionDigest } from './release-scope.mjs';
 import { readBoundArtifact, verifyFrozenPackageContent, verifyReleaseArtifacts } from './release-artifact-verifier.mjs';
 
 const CERTIFICATION_FIELDS = ['schemaVersion', 'kind', 'level', 'overall', 'startedAt', 'finishedAt', 'interfaces', 'subject', 'report', 'cases', 'findings', 'coverageExceptions', 'cleanup'];
@@ -145,7 +145,7 @@ export async function certifyReleaseLevel({
     expectedWitnessSha256,
   });
   if (stableStringify(independentlyDerived) !== stableStringify(automated)) throw new Error('Saved automated verification does not equal a fresh independent derivation.');
-  const prerelease = level === 3 && inputs.scopeSelection.id === PRERELEASE_SCOPE;
+  const prerelease = level === 3 && isPublicScope(inputs.scopeSelection.id);
   const verdict = prerelease ? 'PRERELEASE_PLATFORM_PASS' : level === 3 ? 'INTERNAL_RC_PLATFORM_PASS' : 'PASS';
   const certificationKind = prerelease ? 'aimuse-prerelease-platform-certification' : level === 3 ? 'aimuse-independent-internal-rc-platform-certification' : 'aimuse-independent-level-certification';
   if (certification?.schemaVersion !== schemaVersion || certification.kind !== certificationKind || certification.level !== level || certification.overall !== verdict) throw new Error('Level certification schema or disposition is invalid.');
@@ -191,6 +191,10 @@ export async function certifyReleaseLevel({
       if (declaration.bytes !== bytes.length) throw new Error(`Certification evidence size drifted for ${entry.id}.`);
       evidenceDigests.push({ caseId: entry.id, path: declaration.path, sha256: declaration.sha256 });
     }
+  }
+  if (inputs.scopeSelection?.id === HOTFIX_SCOPE && !evidenceDigests.some(item =>
+    item.caseId === 'RC5-baseline-and-delta' && item.sha256 === contract.hotfix.platformEvidence[inputs.scopeSelection.platformKey])) {
+    throw new Error('RC5 must bind the original RC4 platform verification.');
   }
   const evidencePathUses = new Map();
   const evidenceDigestUses = new Map();
@@ -278,7 +282,7 @@ async function main() {
   });
   const bytes = Buffer.from(`${JSON.stringify(report, null, 2)}\n`);
   const artifact = await publishExclusive(outputPath, bytes);
-  process.stdout.write(`${JSON.stringify({ schemaVersion: report.schemaVersion, kind: report.scopeSelection?.id === PRERELEASE_SCOPE ? 'aimuse-prerelease-platform-verification-reference' : report.level === 3 ? 'aimuse-internal-rc-platform-verification-reference' : 'aimuse-full-level-verification-reference', verdict: report.verdict, level: report.level, path: artifact.path, bytes: artifact.bytes, sha256: artifact.sha256 }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ schemaVersion: report.schemaVersion, kind: isPublicScope(report.scopeSelection?.id) ? 'aimuse-prerelease-platform-verification-reference' : report.level === 3 ? 'aimuse-internal-rc-platform-verification-reference' : 'aimuse-full-level-verification-reference', verdict: report.verdict, level: report.level, path: artifact.path, bytes: artifact.bytes, sha256: artifact.sha256 }, null, 2)}\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch((error) => {

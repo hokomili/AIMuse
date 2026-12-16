@@ -67,6 +67,9 @@ describe('scoped RC synthetic artifact bindings', () => {
     try {
       await makeFrozenPackage({ paths: { workspace: 'work', forgeOutDirectory: 'out' }, scopeSelection: { platform: 'darwin', architecture: 'arm64' } });
       expect(maker).toHaveBeenCalledExactlyOnceWith({ dir: 'work', outDir: 'out', platform: 'darwin', arch: 'arm64', skipPackage: true, interactive: false });
+      await makeFrozenPackage({ paths: { workspace: 'work', forgeOutDirectory: 'out' },
+        scopeSelection: { id: 'public-prerelease-rc5', platform: 'win32', architecture: 'x64' } });
+      expect(maker).toHaveBeenLastCalledWith(expect.objectContaining({ overrideTargets: ['zip'], skipPackage: true }));
     } finally { maker.mockRestore(); }
   });
 

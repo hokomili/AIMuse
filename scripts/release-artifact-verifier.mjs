@@ -197,7 +197,7 @@ export async function verifyReleaseArtifacts({ inputs, contract, subject, packag
       await verifyArchiveBindings(resolve(runRoot, file.path), bindings, prefix, file.kind === 'nupkg', inputs.scopeSelection.platform === 'darwin');
     }
   }
-  if (inputs.scopeSelection.platform === 'win32') {
+  if (inputs.scopeSelection.platform === 'win32' && required.includes('nupkg')) {
     const packageFile = record.files.find(file => file.kind === 'nupkg');
     const releaseFile = record.files.find(file => file.kind === 'releases');
     const releaseBytes = await readBoundArtifact(runRoot, { path: releaseFile.path, bytes: releaseFile.bytes, sha256: releaseFile.sha256 });

@@ -1,4 +1,4 @@
-import { INTERNAL_RC_SCOPE, PRERELEASE_SCOPE, PRERELEASE_VERSION, assertScopeSelection, contractFields, createScopeSelection, releaseSchemaVersion } from './release-scope.mjs';
+import { INTERNAL_RC_SCOPE, HOTFIX_SCOPE, HOTFIX_VERSION, PRERELEASE_VERSION, isPublicScope, verifyHotfixDelta, assertScopeSelection, contractFields, createScopeSelection, releaseSchemaVersion } from './release-scope.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, constants, link, lstat, mkdir, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
@@ -269,14 +269,14 @@ async function externalToolchain(environment, { level, scope } = {}) {
     const path = run(xcrunPath, ['--find', name], { label: `xcrun ${name} discovery` });
     values[role] = await describeFile(role, path);
   }
-  if (scope === PRERELEASE_SCOPE && process.platform === 'win32') {
+  if (isPublicScope(scope) && process.platform === 'win32') {
     for (const [role, variable] of [['msbuild', 'AIMUSE_MSBUILD'], ['resourceCompiler', 'AIMUSE_WINDOWS_RC']]) {
       const path = environment[variable];
-      if (!path || !isAbsolute(path)) throw new Error('RC4 requires an absolute ' + variable + ' path.');
+      if (!path || !isAbsolute(path)) throw new Error('Public distribution requires an absolute ' + variable + ' path.');
       values[role] = await describeFile(role, path, toolVersion(path, role, environment));
     }
   }
-  if (scope === PRERELEASE_SCOPE && process.platform === 'darwin') {
+  if (isPublicScope(scope) && process.platform === 'darwin') {
     values.spctl = await describeFile('spctl', '/usr/sbin/spctl');
     for (const name of ['notarytool', 'stapler']) {
       const path = run(xcrunPath, ['--find', name], { label: 'xcrun ' + name + ' discovery' });
@@ -353,10 +353,10 @@ export async function declareReleaseInputs({
 } = {}) {
   releaseSchemaVersion(level);
   if (process.platform === 'win32') environment = windowsEnvironment(environment);
-  if (level === 3 && ![INTERNAL_RC_SCOPE, PRERELEASE_SCOPE].includes(scope)) throw new Error('Level 3 requires explicit --scope=internal-agent-rc2 or public-prerelease-rc4.');
+  if (level === 3 && scope !== INTERNAL_RC_SCOPE && !isPublicScope(scope)) throw new Error('Level 3 requires explicit --scope=internal-agent-rc2, public-prerelease-rc4 or public-prerelease-rc5.');
   if (level !== 3 && scope !== undefined) throw new Error('Only Level 3 supports a release scope.');
-  if (scope !== PRERELEASE_SCOPE && distribution !== undefined) throw new Error('Distribution settings require the RC4 scope.');
-  if (FORBIDDEN_AMBIENT_KEYS.some((key) => environment[key])) throw new Error('Signing, notarization, NODE_OPTIONS, and NODE_PATH must be absent from ambient release inputs. Use explicit RC4 options for signing.');
+  if (!isPublicScope(scope) && distribution !== undefined) throw new Error('Distribution settings require a public scope.');
+  if (FORBIDDEN_AMBIENT_KEYS.some((key) => environment[key])) throw new Error('Signing, notarization, NODE_OPTIONS, and NODE_PATH must be absent from ambient release inputs. Use explicit prerelease options for signing.');
   for (const key of ['AIMUSE_ENABLE_COREAUDIO', 'AIMUSE_ENABLE_WASAPI']) if (environment[key] !== undefined && !['0', '1'].includes(environment[key])) throw new Error(`${key} must be 0 or 1 when declared.`);
   const root = resolve(workspace);
   const runRoot = resolve(formalRunRoot ?? '');
@@ -409,7 +409,7 @@ export async function declareReleaseInputs({
   const contractPath = resolve(root, FORMAL_RELEASE_CONTRACT_PATH);
   const contractBytes = await readFile(contractPath);
   const contract = parseContract(contractBytes, level);
-  if (scope === PRERELEASE_SCOPE && JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version !== PRERELEASE_VERSION) throw new Error('RC4 package version mismatch.');
+  if (isPublicScope(scope) && JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version !== (scope === HOTFIX_SCOPE ? HOTFIX_VERSION : PRERELEASE_VERSION)) throw new Error('Prerelease package version mismatch.');
   const tools = await captureToolchain(environment, { level, scope });
   const scopeSelection = level === 3 ? createScopeSelection({ scope, distribution, platform: process.platform, architecture: environment.AIMUSE_VERIFY_PACKAGE_ARCH || process.arch }, contract) : undefined;
   if (level === 3 && scopeSelection.architecture !== process.arch) throw new Error('Scoped RC host architecture is invalid.');
@@ -449,6 +449,7 @@ export async function declareReleaseInputs({
       mkdir(executionEnvironment.APPDATA, { mode: 0o700 }),
     ]);
   }
+  if (scope === HOTFIX_SCOPE) verifyHotfixDelta({ workspace: root, gitPath: tools.git.canonicalPath, environment: executionEnvironment, contract });
   const sourceInputs = await captureSource(root, { gitPath: tools.git.canonicalPath, gitEnvironment: executionEnvironment });
   const miniaudio = await captureNativeDependency({
     sourceDirectory: miniaudioSourceDirectory,

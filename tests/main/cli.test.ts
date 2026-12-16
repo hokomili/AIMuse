@@ -24,6 +24,20 @@ const guard = `
     Server.prototype.listen = () => { throw Error('Unexpected server'); };
   `;
 
+// A reader that leaves before the reply, as `aimuse tools | Select-Object -First 1` did on Windows. Its end of the pipe
+// closes before the child starts, so the first reply's write fails on every platform, whatever the reader's timing.
+async function withReaderGone(args: string[], requests: object[] = []) {
+  const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(guard),
+    'scripts/aimuse.mjs', ...args], { windowsHide: true });
+  child.stdout.destroy();
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += String(chunk); });
+  if (requests.length) child.stdin.end(requests.map(request => JSON.stringify(request)).join('\n'));
+  else child.stdin.end();
+  const [code] = await once(child, 'close');
+  return { code, stderr };
+}
+
 it('distinguishes launch authority from the requested operation and refuses ambiguous inputs', async () => {
   expect((await parseCli(['new', '--help'])).request).toEqual({ command: 'help', args: {} });
   await expect(parseCli(['--project', '.', '--personal', 'stream'])).rejects.toThrow('Choose one');
@@ -90,6 +104,44 @@ it('runs a complete agent session without an SDK, Electron, a listener, or impli
     expect(replies[8].data.capture).toBeTruthy();
     expect(replies[9].data.capture).toBeTruthy();
     expect(replies[10]).toMatchObject({ ok: false, data: { imported: [] } });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30000);
+
+it('stops a one-shot command whose reader has gone with one stderr line, and delivers the whole reply to a reader that stays', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aimuse-cli-'));
+  try {
+    expect(await withReaderGone(['--profile', root, 'tools']))
+      .toEqual({ code: 141, stderr: 'AIMuse CLI: Standard output closed before the reply was delivered.\n' });
+    const kept = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(guard),
+      'scripts/aimuse.mjs', '--profile', root, 'tools'], { encoding: 'utf8', windowsHide: true, timeout: 25000 });
+    expect(kept.status, kept.stderr).toBe(0);
+    expect(kept.stderr).toBe('');
+    expect(kept.stdout.split('\n')).toHaveLength(2);
+    expect(JSON.parse(kept.stdout).data).toHaveLength(12);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30000);
+
+it('runs no queued request after a stream reply its reader cannot receive, and releases the workspace', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aimuse-cli-'));
+  try {
+    const destination = join(root, 'mix.wav');
+    expect(await withReaderGone(['--profile', root, '--trust-folder', root, 'session'], [
+      { id: 'new', command: 'project new', args: { name: 'Pulse', bpm: 120 } },
+      { command: 'apply', args: { clientOperationId: 'beat-1', score: [{ name: 'Keys', beats: 2, notes: [[0, 60, 1, 80]] }] } },
+      { command: 'export master', args: { destination, endTick: 1920 } },
+    ])).toEqual({ code: 141,
+      stderr: 'AIMuse CLI: Standard output closed before the reply to request "new" was delivered. No later request ran.\n' });
+    await expect(readFile(destination)).rejects.toMatchObject({ code: 'ENOENT' });
+    const next = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(guard),
+      'scripts/aimuse.mjs', '--profile', root, 'session'], {
+      encoding: 'utf8', input: JSON.stringify({ command: 'status' }), windowsHide: true, timeout: 25000,
+    });
+    expect(next.status, next.stderr).toBe(0);
+    expect(JSON.parse(next.stdout)).toMatchObject({ ok: true });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -177,6 +229,14 @@ it('edits the attached editor’s unsaved project through a separate CLI process
       await vi.waitFor(() => expect(p.getMcpInfo().sessions).toHaveLength(0));
       expect(p.getActiveProjectId()).toBe(project.id);
       await expect(readFile(join(profile, 'aimuse-cli', 'active-project'))).rejects.toMatchObject({ code: 'ENOENT' });
+      // A live edit queued behind a reply the reader cannot receive never reaches the open project.
+      const track = structuredClone(p.getActiveProject()!.tracks[trackId]);
+      expect(await withReaderGone(['--project', root, '--live', 'stream'], [
+        { id: 'status', command: 'status' },
+        { command: 'apply', args: { operations: [{ kind: 'track.update', trackId, changes: { pan: 0.5 }, expectedRevision: track.revision }] } },
+      ])).toEqual({ code: 141,
+        stderr: 'AIMuse CLI: Standard output closed before the reply to request "status" was delivered. No later request ran.\n' });
+      expect(p.getActiveProject()!.tracks[trackId]).toEqual(track);
     } finally {
       if (child.exitCode === null) child.kill();
     }

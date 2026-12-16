@@ -1,5 +1,7 @@
 # AIMuse formal verification
 
+For the CLI pipe fix, use the [RC5 ZIP release procedure](RC5.md#verifying-the-fix). The RC4 and internal scopes below retain their original requirements.
+
 **Everyday work ends with [focused evidence](CONTRIBUTING.md#finish-a-change).** Use `npm run test:plan` to inspect impact, `npm test` for affected unit and integration tests and `npm run verify` to include relevant static and native checks. After fixes, supply the paths that changed since the last result. The rest of this document is for a separately requested formal run. Choose the applicable level once. A failed or interrupted gate does not create a new assignment or hold up unrelated development.
 
 For everyday agent workflows use the [CLI](CLI.md) in an isolated profile. Check the changed route with `--where`, then exercise the affected behavior in a single `stream`. A CLI change can use `npm run focus -- tests/main/cli.test.ts`. Keep the explicit MCP compatibility checks in the formal scope. The release harness opts in with its connection-file request. Changing the default does not invalidate an unrelated passing result.

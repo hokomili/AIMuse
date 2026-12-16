@@ -1,5 +1,7 @@
 # QA and release gates
 
+For the CLI pipe fix, use the [RC5 ZIP release procedure](RC5.md#verifying-the-fix). The RC4 and internal scopes below retain their original requirements.
+
 Testing policy, 2026-12-09: there is no independent tester and no model requirement. The agent that develops a change runs the formal levels itself, with no subagents and no duplicate runs, and the user signs off. Focused development checks may run at any time. Keep consumers locked and use the single Mac development slot in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 The release ladder mirrors the intended AIDraw discipline. [TESTING.md](TESTING.md) is the executable source of truth for formal Level 1–3 QA; this document summarizes product-specific blockers. A green lower level does not waive a higher level.
